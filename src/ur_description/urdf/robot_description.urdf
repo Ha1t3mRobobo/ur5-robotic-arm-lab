@@ -5,12 +5,15 @@
 <!-- =================================================================================== -->
 <robot name="ur5" xmlns:xacro="http://www.ros.org/wiki/xacro">
   <!-- common stuff -->
+  
+  <!--
+  
   <gazebo>
-    <plugin filename="libgazebo_ros_control.so" name="ros_control">
-      <!--robotNamespace>/</robotNamespace-->
-      <!--robotSimType>gazebo_ros_control/DefaultRobotHWSim</robotSimType-->
+    <plugin filename="gz_ros2_control-system" name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+      <parameters>$(find ur_description)/config/ros2_controllers.yaml</parameters>
     </plugin>
-    <!--
+
+
     <plugin name="gazebo_ros_power_monitor_controller" filename="libgazebo_ros_power_monitor.so">
       <alwaysOn>true</alwaysOn>
       <updateRate>1.0</updateRate>
@@ -23,8 +26,12 @@
       <dischargeVoltage>15.52</dischargeVoltage>
       <chargeVoltage>16.41</chargeVoltage>
     </plugin>
--->
+
   </gazebo>
+
+     -->
+
+     
   <!-- ur5 -->
   <!-- Inertia parameters -->
   <!-- This mass might be incorrect -->

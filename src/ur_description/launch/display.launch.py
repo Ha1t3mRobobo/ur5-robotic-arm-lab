@@ -11,7 +11,7 @@ from ament_index_python.packages import get_package_share_directory
 def generate_launch_description():
     share_dir = get_package_share_directory('ur_description')
 
-    xacro_file = os.path.join(share_dir, 'urdf', 'ur5_joint_limited_robot.urdf')
+    xacro_file = os.path.join(share_dir, 'urdf', 'robot_description.urdf')
     robot_description_config = xacro.process_file(xacro_file)
     robot_urdf = robot_description_config.toxml()
 
