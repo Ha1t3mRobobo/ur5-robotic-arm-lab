@@ -1,0 +1,47 @@
+# ROS 2 / Colcon
+build/
+install/
+log/
+.colcon/
+.ros/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# VS Code
+.vscode/*
+!.vscode/extensions.json
+
+# IDEs
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# ROS bags
+*.bag
+*.db3
+*.mcap
