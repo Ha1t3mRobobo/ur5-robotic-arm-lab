@@ -4,10 +4,10 @@ moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControll
 
 moveit_simple_controller_manager:
   controller_names:
-    - alpha_testing_planing_groupe_controller
-    - gripper_controller
+    - arm_planning_group_controller
+    - robotiq_85_gripper_planning_group_controller
 
-  alpha_testing_planing_groupe_controller:
+  arm_planning_group_controller:
     type: FollowJointTrajectory
     joints:
       - shoulder_pan_joint
@@ -18,10 +18,7 @@ moveit_simple_controller_manager:
       - wrist_3_joint
     action_ns: follow_joint_trajectory
     default: true
-
-  gripper_controller:
+  robotiq_85_gripper_planning_group_controller:
     type: FollowJointTrajectory
     joints:
       - robotiq_85_left_knuckle_joint
-    action_ns: follow_joint_trajectory
-    default: true

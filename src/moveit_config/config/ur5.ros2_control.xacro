@@ -50,7 +50,6 @@
                 </state_interface>
                 <state_interface name="velocity"/>
             </joint>
-            <!-- Robotiq 2F-85: only the master joint is actuated, the remaining gripper joints follow it through the URDF <mimic> tags -->
             <joint name="robotiq_85_left_knuckle_joint">
                 <command_interface name="position"/>
                 <state_interface name="position">

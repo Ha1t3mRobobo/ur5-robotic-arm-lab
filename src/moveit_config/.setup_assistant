@@ -1,13 +1,13 @@
 moveit_setup_assistant_config:
   urdf:
     package: ur_description
-    relative_path: urdf/robot_description.urdf
+    relative_path: urdf/robot_description_expanded.urdf
   srdf:
     relative_path: config/ur5.srdf
   package_settings:
-    author_name: ha1t3mrobobo
+    author_name: Ha1t3mRobobo
     author_email: h_hechaichi@ensta.edu.dz
-    generated_timestamp: 1795641663
+    generated_timestamp: 1795732997
   control_xacro:
     command:
       - position

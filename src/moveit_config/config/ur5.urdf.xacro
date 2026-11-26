@@ -3,7 +3,7 @@
     <xacro:arg name="initial_positions_file" default="initial_positions.yaml" />
 
     <!-- Import ur5 urdf file -->
-    <xacro:include filename="$(find ur_description)/urdf/robot_description.urdf" />
+    <xacro:include filename="$(find ur_description)/urdf/robot_description_expanded.urdf" />
 
     <!-- Import control_xacro -->
     <xacro:include filename="ur5.ros2_control.xacro" />

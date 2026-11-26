@@ -13,6 +13,36 @@ joint_limits:
     max_velocity: 3.1499999999999999
     has_acceleration_limits: true
     max_acceleration: 1.0
+  robotiq_85_left_finger_tip_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_left_inner_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_left_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_finger_tip_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_inner_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
   shoulder_lift_joint:
     has_velocity_limits: true
     max_velocity: 3.1499999999999999
@@ -36,10 +66,5 @@ joint_limits:
   wrist_3_joint:
     has_velocity_limits: true
     max_velocity: 3.2000000000000002
-    has_acceleration_limits: true
-    max_acceleration: 1.0
-  robotiq_85_left_knuckle_joint:
-    has_velocity_limits: true
-    max_velocity: 2.0
     has_acceleration_limits: true
     max_acceleration: 1.0
