@@ -7,3 +7,4 @@ initial_positions:
   wrist_1_joint: 0
   wrist_2_joint: 0
   wrist_3_joint: 0
+  robotiq_85_left_knuckle_joint: 0

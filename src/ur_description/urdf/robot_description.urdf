@@ -4,6 +4,8 @@
 <!-- |    EDITING THIS FILE BY HAND IS NOT RECOMMENDED                                 | -->
 <!-- =================================================================================== -->
 <robot name="ur5" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <!-- Robotiq 2F-85 gripper macro (package robotiq_85_gripper) -->
+  <xacro:include filename="$(find robotiq_85_gripper)/urdf/robotiq_85_gripper.urdf.xacro"/>
   <!-- common stuff -->
   
   <!--
@@ -333,49 +335,19 @@
       <origin rpy="0 0 0" xyz="0 0 0"/>
       <inertia ixx="0" ixy="0" ixz="0" iyy="0" iyz="0" izz="0"/>
     </inertial>
-    <visual>
-      <geometry>
-	<box size="0.005 0.02 0.05" />
-      </geometry>
-      <origin xyz="0.03 0 0.035" />
-    </visual>
-    <visual>
-      <geometry>
-	<box size="0.005 0.02 0.05" />
-      </geometry>
-      <origin xyz="-0.03 0 0.035" />
-    </visual>
-    <visual>
-      <geometry>
-	<box size="0.065 0.02 0.005" />
-      </geometry>
-      <origin xyz="0 0 0.01" />
-    </visual>
-
-    <collision>
-      <geometry>
-	<box size="0.005 0.02 0.05" />
-      </geometry>
-      <origin xyz="0.03 0 0.035" />
-    </collision>
-    <collision>
-      <geometry>
-	<box size="0.005 0.02 0.05" />
-      </geometry>
-      <origin xyz="-0.03 0 0.035" />
-    </collision>
-    <collision>
-      <geometry>
-	<box size="0.065 0.02 0.005" />
-      </geometry>
-      <origin xyz="0 0 0.01" />
-    </collision>
   </link>
   <joint name="wrist_3_link-tool0_fixed_joint" type="fixed">
     <origin rpy="-1.570796325 0 0" xyz="0 0.0823 0"/>
     <parent link="wrist_3_link"/>
     <child link="tool0"/>
   </joint>
+  <!-- Robotiq 2F-85 mounted on the tool flange.
+       Gripper frame: +x = approach direction, fingers close along y, joint axes along z.
+       rpy maps gripper +x -> tool0 +z (out of the flange) and gripper y -> tool0 x, i.e. the fingers
+       close along tool0 x, the same layout as the old passive gripper. Change rpy to rotate it around tool0 z. -->
+  <xacro:robotiq_85_gripper prefix="" parent="tool0">
+    <origin xyz="0 0 0" rpy="${-pi/2} ${-pi/2} 0"/>
+  </xacro:robotiq_85_gripper>
   <link name="world"/>
   <joint name="world_joint" type="fixed">
     <parent link="world"/>
