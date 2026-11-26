@@ -7,7 +7,7 @@ moveit_setup_assistant_config:
   package_settings:
     author_name: Ha1t3mRobobo
     author_email: h_hechaichi@ensta.edu.dz
-    generated_timestamp: 1795732997
+    generated_timestamp: 1795734358
   control_xacro:
     command:
       - position

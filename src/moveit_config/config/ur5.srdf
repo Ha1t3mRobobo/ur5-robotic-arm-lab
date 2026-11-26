@@ -10,19 +10,9 @@
     <!--CHAINS: When a chain is specified, all the links along the chain (including endpoints) are included in the group. Additionally, all the joints that are parents to included links are also included. This means that joints along the chain and the parent joint of the base link are included in the group-->
     <!--SUBGROUPS: Groups can also be formed by referencing to already defined group names-->
     <group name="arm_planning_group">
-        <joint name="world_joint"/>
-        <joint name="base_link-base_fixed_joint"/>
-        <joint name="shoulder_pan_joint"/>
-        <joint name="shoulder_lift_joint"/>
-        <joint name="elbow_joint"/>
-        <joint name="wrist_1_joint"/>
-        <joint name="wrist_2_joint"/>
-        <joint name="wrist_3_joint"/>
-        <joint name="wrist_3_link-tool0_fixed_joint"/>
-        <joint name="robotiq_85_base_joint"/>
-        <joint name="robotiq_85_tcp_joint"/>
+        <chain base_link="world" tip_link="robotiq_85_base_link"/>
     </group>
-    <group name="robotiq_85_gripper_planning_group">
+    <group name="robotiq_85_gripper_plannig_group">
         <joint name="robotiq_85_left_inner_knuckle_joint"/>
         <joint name="robotiq_85_left_finger_tip_joint"/>
         <joint name="robotiq_85_left_knuckle_joint"/>
@@ -34,34 +24,25 @@
     </group>
     <!--GROUP STATES: Purpose: Define a named state for a particular group, in terms of joint values. This is useful to define states like 'folded arms'-->
     <group_state name="home" group="arm_planning_group">
-        <joint name="elbow_joint" value="1.57"/>
-        <joint name="shoulder_lift_joint" value="-1.57"/>
-        <joint name="shoulder_pan_joint" value="0"/>
-        <joint name="wrist_1_joint" value="3.1415"/>
-        <joint name="wrist_2_joint" value="0"/>
-        <joint name="wrist_3_joint" value="0"/>
-    </group_state>
-    <group_state name="Pose_UP" group="arm_planning_group">
         <joint name="elbow_joint" value="0"/>
         <joint name="shoulder_lift_joint" value="-1.57"/>
         <joint name="shoulder_pan_joint" value="0"/>
         <joint name="wrist_1_joint" value="-1.57"/>
-        <joint name="wrist_2_joint" value="-1.57"/>
-        <joint name="wrist_3_joint" value="1.57"/>
+        <joint name="wrist_2_joint" value="0"/>
+        <joint name="wrist_3_joint" value="0"/>
     </group_state>
-    <group_state name="Pose_RANDOM1" group="robotiq_85_gripper_planning_group">
-        <joint name="robotiq_85_left_knuckle_joint" value="0.804"/>
-    </group_state>
-    <group_state name="POSE_RANDOM_2" group="arm_planning_group">
-        <joint name="elbow_joint" value="2.4125"/>
-        <joint name="shoulder_lift_joint" value="-1.6836"/>
-        <joint name="shoulder_pan_joint" value="-1.4059"/>
-        <joint name="wrist_1_joint" value="2.482"/>
-        <joint name="wrist_2_joint" value="-1.6489"/>
-        <joint name="wrist_3_joint" value="1.753"/>
+    <group_state name="pose_random1" group="arm_planning_group">
+        <joint name="elbow_joint" value="1.51"/>
+        <joint name="shoulder_lift_joint" value="-1.0935"/>
+        <joint name="shoulder_pan_joint" value="0"/>
+        <joint name="wrist_1_joint" value="0.2951"/>
+        <joint name="wrist_2_joint" value="0"/>
+        <joint name="wrist_3_joint" value="2.3778"/>
     </group_state>
     <!--END EFFECTOR: Purpose: Represent information about an end effector.-->
-    <end_effector name="robotiq_85_gripper" parent_link="tool0" group="robotiq_85_gripper_planning_group"/>
+    <end_effector name="robotiq_85_gripper" parent_link="tool0" group="robotiq_85_gripper_plannig_group"/>
+    <!--VIRTUAL JOINT: Purpose: this element defines a virtual joint between a robot link and an external frame of reference (considered fixed with respect to the robot)-->
+    <virtual_joint name="virtual_joint" type="fixed" parent_frame="virtual_frame" child_link="base_link"/>
     <!--DISABLE COLLISIONS: By default it is assumed that any link of the robot could potentially come into collision with any other link in the robot. This tag disables collision checking between a specified pair of links. -->
     <disable_collisions link1="base_link" link2="shoulder_link" reason="Adjacent"/>
     <disable_collisions link1="ee_link" link2="robotiq_85_base_link" reason="Never"/>
