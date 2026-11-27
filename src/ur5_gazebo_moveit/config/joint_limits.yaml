@@ -1,0 +1,76 @@
+# joint_limits.yaml allows the dynamics properties specified in the URDF to be overwritten or augmented as needed
+
+# For beginners, we downscale velocity and acceleration limits.
+# You can always specify higher scaling factors (<= 1.0) in your motion requests.  # Increase the values below to 1.0 to always move at maximum speed.
+default_velocity_scaling_factor: 0.1
+default_acceleration_scaling_factor: 0.1
+
+# Specific joint properties can be changed with the keys [max_position, min_position, max_velocity, max_acceleration]
+# Joint limits can be turned off with [has_velocity_limits, has_acceleration_limits]
+joint_limits:
+  elbow_joint:
+    has_velocity_limits: true
+    max_velocity: 3.1499999999999999
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_left_finger_tip_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_left_inner_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_left_knuckle_joint:
+    # URDF range is [0, 0.804]. Gazebo reports tiny values like -4e-14 / 0.8040001,
+    # which MoveIt rejects as "start state out of bounds". Planning range is
+    # widened by 0.02 rad; Gazebo still enforces the real limits.
+    has_position_limits: true
+    min_position: -0.02
+    max_position: 0.824
+    has_velocity_limits: true
+    max_velocity: 2.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_finger_tip_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_inner_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  robotiq_85_right_knuckle_joint:
+    has_velocity_limits: true
+    max_velocity: 100.0
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  shoulder_lift_joint:
+    has_velocity_limits: true
+    max_velocity: 3.1499999999999999
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  shoulder_pan_joint:
+    has_velocity_limits: true
+    max_velocity: 3.1499999999999999
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  wrist_1_joint:
+    has_velocity_limits: true
+    max_velocity: 3.2000000000000002
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  wrist_2_joint:
+    has_velocity_limits: true
+    max_velocity: 3.2000000000000002
+    has_acceleration_limits: true
+    max_acceleration: 1.0
+  wrist_3_joint:
+    has_velocity_limits: true
+    max_velocity: 3.2000000000000002
+    has_acceleration_limits: true
+    max_acceleration: 1.0

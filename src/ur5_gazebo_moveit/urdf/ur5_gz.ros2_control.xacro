@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="ur5_gz_ros2_control" params="name initial_positions_file hw_plugin mimic_in_ros2_control:=true">
+    <xacro:property name="initial_positions" value="${xacro.load_yaml(initial_positions_file)['initial_positions']}"/>
+
+    <ros2_control name="${name}" type="system">
+      <hardware>
+        <plugin>${hw_plugin}</plugin>
+      </hardware>
+
+      <xacro:macro name="pos_joint" params="joint">
+        <joint name="${joint}">
+          <command_interface name="position"/>
+          <state_interface name="position">
+            <param name="initial_value">${initial_positions[joint]}</param>
+          </state_interface>
+          <state_interface name="velocity"/>
+        </joint>
+      </xacro:macro>
+
+      <xacro:pos_joint joint="shoulder_pan_joint"/>
+      <xacro:pos_joint joint="shoulder_lift_joint"/>
+      <xacro:pos_joint joint="elbow_joint"/>
+      <xacro:pos_joint joint="wrist_1_joint"/>
+      <xacro:pos_joint joint="wrist_2_joint"/>
+      <xacro:pos_joint joint="wrist_3_joint"/>
+      <xacro:pos_joint joint="robotiq_85_left_knuckle_joint"/>
+
+      <!-- Mimic joints of the gripper: their relation to the left knuckle comes
+           from the <mimic> tags of the URDF. ros2_control (Jazzy) does NOT allow
+           command interfaces on mimic joints, so only state interfaces here. -->
+      <xacro:if value="${mimic_in_ros2_control}">
+        <xacro:macro name="mimic_joint" params="joint">
+          <joint name="${joint}">
+            <state_interface name="position"/>
+            <state_interface name="velocity"/>
+          </joint>
+        </xacro:macro>
+        <xacro:mimic_joint joint="robotiq_85_right_knuckle_joint"/>
+        <xacro:mimic_joint joint="robotiq_85_left_inner_knuckle_joint"/>
+        <xacro:mimic_joint joint="robotiq_85_right_inner_knuckle_joint"/>
+        <xacro:mimic_joint joint="robotiq_85_left_finger_tip_joint"/>
+        <xacro:mimic_joint joint="robotiq_85_right_finger_tip_joint"/>
+      </xacro:if>
+    </ros2_control>
+  </xacro:macro>
+</robot>
