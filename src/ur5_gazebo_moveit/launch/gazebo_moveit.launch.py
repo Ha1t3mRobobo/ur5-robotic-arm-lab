@@ -50,8 +50,14 @@ def generate_launch_description():
     gz = _gz_settings()
 
     # ------------------------------------------------------------------ arguments
-    world_arg = DeclareLaunchArgument("world", default_value="empty.sdf",
-                                      description="Gazebo world file")
+    world_arg = DeclareLaunchArgument(
+        "world", default_value=os.path.join(pkg_share, "worlds", "pick_place_world.sdf"),
+        description="Gazebo world file (full path, or e.g. empty.sdf)")
+    # robot base height: the robot stands on the table (table top = 0.75 m in the world)
+    spawn_z_arg = DeclareLaunchArgument("spawn_z", default_value="0.75",
+                                        description="Height at which the robot is spawned (0.0 for empty.sdf)")
+    scene_arg = DeclareLaunchArgument("add_scene", default_value="true",
+                                      description="Add table/tray to the MoveIt planning scene")
     rviz_arg = DeclareLaunchArgument("use_rviz", default_value="true")
     gui_arg = DeclareLaunchArgument("gui", default_value="true",
                                     description="false = run Gazebo server only (no 3D window, much lighter)")
@@ -118,7 +124,8 @@ def generate_launch_description():
     spawn_robot = Node(
         package="ros_gz_sim",
         executable="create",
-        arguments=["-name", "ur5", "-topic", "robot_description", "-z", "0.0"],
+        arguments=["-name", "ur5", "-topic", "robot_description",
+                   "-z", LaunchConfiguration("spawn_z")],
         output="screen",
     )
 
@@ -166,6 +173,13 @@ def generate_launch_description():
         parameters=[moveit_config.to_dict(), move_group_params, sim_time],
     )
 
+    scene_objects = Node(
+        package=pkg,
+        executable="add_scene_objects.py",
+        output="screen",
+        condition=IfCondition(LaunchConfiguration("add_scene")),
+    )
+
     static_tf = generate_static_virtual_joint_tfs_launch(moveit_config)
 
     rviz = Node(
@@ -194,12 +208,14 @@ def generate_launch_description():
     after_arm = RegisterEventHandler(
         OnProcessExit(target_action=arm_spawner, on_exit=[gripper_spawner]))
     after_gripper = RegisterEventHandler(
-        OnProcessExit(target_action=gripper_spawner, on_exit=[move_group, static_tf, rviz]))
+        OnProcessExit(target_action=gripper_spawner, on_exit=[move_group, static_tf, rviz, scene_objects]))
 
     return LaunchDescription([
         world_arg,
         rviz_arg,
         gui_arg,
+        spawn_z_arg,
+        scene_arg,
         set_gz_path,
         set_ign_path,
         rsp,

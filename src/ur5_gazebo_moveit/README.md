@@ -18,7 +18,27 @@ colcon build --symlink-install
 source install/setup.bash
 ros2 launch ur5_gazebo_moveit gazebo_moveit.launch.py
 ```
-Launch args: `use_rviz:=false`, `gui:=false` (Gazebo without 3D window), `world:=empty.sdf`.
+Launch args: `use_rviz:=false`, `gui:=false` (Gazebo without 3D window), `add_scene:=false`,
+`world:=empty.sdf spawn_z:=0.0` (back to the empty world).
+
+## Pick & place world (`worlds/pick_place_world.sdf`)
+Self-contained (primitives only, no Fuel download, no absolute paths). Table top at z = 0.75 m,
+the robot is spawned on it at the back edge (`spawn_z:=0.75`). In the robot/MoveIt frame (`world`,
+origin = robot base, z up from the table surface):
+
+| object | x | y | notes |
+|---|---|---|---|
+| red_cube (5 cm, 100 g) | 0.45 | 0.20 | |
+| green_cube (5 cm, 100 g) | 0.55 | 0.05 | |
+| yellow_block (4x4x8 cm) | 0.40 | -0.15 | |
+| blue_can (r 3 cm, h 9 cm) | 0.50 | 0.30 | |
+| orange_cyl (r 2.5 cm, h 6 cm) | 0.30 | 0.25 | |
+| place_tray (22x22 cm) | 0.45 | -0.30 | place target |
+
+All objects are < 8.5 cm wide so the Robotiq 85 can grip them. The table and the tray are also added
+to the MoveIt planning scene by `scripts/add_scene_objects.py` (so plans avoid the table); the objects
+are not, so you can attach/remove them yourself. Keep `TABLE_H` there in sync with the SDF.
+
 
 In RViz: Planning Group `arm_planning_group` -> pick a goal / "home" -> **Plan & Execute**.
 For the gripper use group `robotiq_85_gripper_plannig_group` (name typo is from your SRDF)
@@ -44,3 +64,21 @@ ros2 action list | grep follow_joint_trajectory
 - Fingers not following the left knuckle: in `urdf/ur5_gz.urdf.xacro` try `mimic_in_ros2_control` = `false`.
 - Robot invisible / mesh errors in Gazebo: check `echo $GZ_SIM_RESOURCE_PATH` contains your `install/*/share`.
 - "Start state deviates": raise `trajectory_execution.allowed_start_tolerance` in the launch file.
+
+## Commanding the end effector and the gripper
+`scripts/arm_commander.py` (CLI + Python class) and `scripts/pick_place_demo.py` (example).
+Coordinates are in the `world` frame = robot base, z = 0 is the table surface, gripper points down by default.
+```bash
+ros2 run ur5_gazebo_moveit arm_commander.py pose 0.45 0.20 0.20            # go above the red cube
+ros2 run ur5_gazebo_moveit arm_commander.py pose 0.45 0.20 0.035 --linear  # straight down
+ros2 run ur5_gazebo_moveit arm_commander.py gripper 0.45                   # angle in rad: 0 open, 0.804 closed
+ros2 run ur5_gazebo_moveit arm_commander.py open | close | home
+ros2 run ur5_gazebo_moveit pick_place_demo.py
+```
+Options: `--yaw 1.57` (rotate gripper about vertical), `--rpy R P Y` (full orientation), `--speed 0.1`.
+
+## Run logging / plots
+`pick_place_demo.py` records `/joint_states` and the TCP pose (`experiment_logger.py`) and writes, at the end,
+`~/robotic_arm/experiments/pickandplace_demo/run_<date>_<time>/` with PNG plots (positions, velocities,
+accelerations, torques, TCP trajectory, gripper), CSV files and `summary.txt`. Needs `sudo apt install python3-matplotlib`.
+Torque needs the `effort` state interface (added in `urdf/ur5_gz.ros2_control.xacro`).
