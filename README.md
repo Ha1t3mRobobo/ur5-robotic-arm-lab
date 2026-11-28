@@ -12,7 +12,7 @@ accelerations, torques, end-effector trajectory).
 | | |
 |---|---|
 | ROS 2 | Jazzy Jalisco |
-| Simulator | Gazebo Harmonic (`gz sim`, **not** Gazebo Classic) |
+| Simulator | Gazebo Harmonic |
 | Motion planning | MoveIt 2 (KDL kinematics) |
 | Control | `ros2_control` + `gz_ros2_control`, `joint_trajectory_controller` |
 | Language | Python (scripts / launch), XML (URDF, SDF, SRDF), YAML |
@@ -38,8 +38,7 @@ accelerations, torques, end-effector trajectory).
 
 ## Repository layout
 
-The workspace is `~/robotic_arm`; this folder is its `src/`.
-
+The default workspace is ~/robotic_arm, and this folder corresponds to its src/ directory. If you use a different workspace folder name, update references ***robotic_arm*** in the files to match your folder name.
 ```
 src/
 ├── ur5_gazebo_moveit/        ← MAIN PACKAGE: Gazebo + MoveIt launch, world, controllers, scripts
@@ -116,12 +115,6 @@ colcon build --symlink-install
 source install/setup.bash
 ```
 
-Rebuild only the main package after editing it:
-
-```bash
-colcon build --symlink-install --packages-select ur5_gazebo_moveit
-```
-
 ---
 
 ## Run the simulation
@@ -159,9 +152,7 @@ the SRDF).
 ---
 
 ## The pick-and-place world
-
-`ur5_gazebo_moveit/worlds/pick_place_world.sdf` is **self-contained**: only boxes and cylinders, no Fuel
-downloads and no absolute paths, so it works on any machine.
+`ur5_gazebo_moveit/worlds/pick_place_world.sdf` is a **lightweight, self-contained** world built with simple box and cylinder geometries. More complex test environments will be added in the future.
 
 - Work table: 1.2 × 0.9 m, top surface at **z = 0.75 m** (world frame); legs painted dark grey.
 - The robot is spawned on the table at world `(0, 0, 0.75)`, roughly 25 cm in from the table's back edge.
@@ -206,12 +197,14 @@ ros2 run ur5_gazebo_moveit arm_commander.py close
 ros2 run ur5_gazebo_moveit arm_commander.py home
 ```
 
+> **Note:** Work is in progress on a simpler UI-based version of `arm_commander`.
+
 | Option | Meaning |
 |---|---|
 | `--linear` | Cartesian straight line (use for the final descent / lift) |
 | `--yaw 1.57` | Rotate the gripper about the vertical axis (align fingers with an object) |
 | `--rpy R P Y` | Full orientation in rad (default `0 1.5708 0` = pointing down) |
-| `--speed 0.1` | Velocity/acceleration scaling 0–1 (CLI default 0.3) |
+| `--speed 0.1` | Velocity/acceleration scaling 0–1 (CLI default 0.8) |
 
 How it works: free-space moves go through MoveIt's `MoveGroup` action (position + orientation goal on the
 `robotiq_85_tcp` frame); `--linear` uses `/compute_cartesian_path` + `ExecuteTrajectory`; the gripper and
@@ -317,8 +310,7 @@ LearnRoboticsWROS/robotiq_description), so commit changes there separately.
   five linkage joints are mimic joints. Jazzy's `ros2_control` does not allow command interfaces on mimic
   joints, hence state interfaces only.
 - **Units.** metres, radians, seconds (simulation time), N·m.
-- **Naming.** Controller names follow the Setup Assistant (`arm_planning_group_controller`, …). The
-  gripper SRDF group name contains a typo (`plannig`) that is kept for compatibility.
+- **Naming.** Controller names follow the Setup Assistant (`arm_planning_group_controller`, …).
 
 ---
 
@@ -354,4 +346,4 @@ LearnRoboticsWROS/robotiq_description), so commit changes there separately.
 - UR5 meshes and kinematics from Universal Robots' public description.
 - Package `ur5_gazebo_moveit` and `moveit_config`: BSD-3-Clause. `ur_description` and `robotiq_85_gripper`
   still have `TODO` licence fields in their `package.xml`; set them to match the upstream sources.
-- Maintainer: haitem (h_hechaichi@ensta.edu.dz)
+- Maintainer: Ha1t3mRobobo (h_hechaichi@ensta.edu.dz)
