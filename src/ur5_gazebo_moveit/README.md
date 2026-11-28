@@ -82,3 +82,32 @@ Options: `--yaw 1.57` (rotate gripper about vertical), `--rpy R P Y` (full orien
 `~/robotic_arm/experiments/pickandplace_demo/run_<date>_<time>/` with PNG plots (positions, velocities,
 accelerations, torques, TCP trajectory, gripper), CSV files and `summary.txt`. Needs `sudo apt install python3-matplotlib`.
 Torque needs the `effort` state interface (added in `urdf/ur5_gz.ros2_control.xacro`).
+
+## RGB-D camera + object detection
+A fixed RGB-D camera (`camera_stand` model in `worlds/pick_place_world.sdf`, `rgbd_camera` sensor, 640x480, 10 Hz,
+HFOV 1.2 rad) hangs 0.70 m above the table at robot-frame (0.45, 0, 0.70), looking straight down. Its stand (post at the far
+table edge + arm) is also in the MoveIt planning scene. Image axes seen from above: **image-up = +x, image-left = +y**.
+The world needs the `gz-sim-sensors-system` plugin (added) - without it no camera image is produced.
+
+```bash
+sudo apt install ros-jazzy-vision-msgs python3-opencv ros-jazzy-message-filters
+colcon build --symlink-install && source install/setup.bash
+ros2 launch ur5_gazebo_moveit gazebo_moveit.launch.py          # camera:=false / detect:=false to disable
+ros2 topic hz /camera/color/image_raw
+ros2 topic echo /detected_objects --once
+ros2 run rqt_image_view rqt_image_view /camera/debug_image      # annotated image
+```
+| topic | type |
+|---|---|
+| `/camera/color/image_raw`, `/camera/color/camera_info` | RGB + intrinsics |
+| `/camera/depth/image_raw` | depth, 32FC1, metres (z-depth) |
+| `/camera/depth/points` | PointCloud2 |
+| `/detected_objects` | `vision_msgs/Detection3DArray`, frame `world` - `id`/`class_id` = `<color>_<box|cylinder>`, `bbox.center` = object centre (z = height/2, yaw of the long side), `bbox.size` = footprint + height |
+| `/detected_objects/markers` | RViz markers (add a MarkerArray display) |
+
+Static TF `world -> camera_optical_frame` is published by the launch file (values must match the camera pose in the SDF).
+Detector parameters: `config/perception.yaml`. Algorithm (`scripts/object_detection.py`, no ROS): depth -> 3D points in `world` ->
+everything higher than 1.5 cm above the table inside the workspace ROI -> blobs (split along depth jumps) -> top face ->
+centre / yaw / footprint, colour from the hue. The tray (too big) and the robot arm are rejected by the size filter.
+Limits: move the arm out of the camera view before detecting (home pose is fine); objects touching each other merge into one blob.
+`test/synth_detection_test.py` checks the detector offline on a synthetic render of the world (no ROS/Gazebo needed).

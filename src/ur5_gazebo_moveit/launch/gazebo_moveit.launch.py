@@ -61,6 +61,10 @@ def generate_launch_description():
     rviz_arg = DeclareLaunchArgument("use_rviz", default_value="true")
     gui_arg = DeclareLaunchArgument("gui", default_value="true",
                                     description="false = run Gazebo server only (no 3D window, much lighter)")
+    camera_arg = DeclareLaunchArgument("camera", default_value="true",
+                                       description="Bridge the RGB-D camera of the world to ROS + publish its TF")
+    detect_arg = DeclareLaunchArgument("detect", default_value="true",
+                                       description="Run the object detector (needs camera:=true)")
 
     # ------------------------------------------------- gazebo must find the meshes
     # URDF uses package://ur_description/... and package://robotiq_85_gripper/...
@@ -134,6 +138,53 @@ def generate_launch_description():
         executable="parameter_bridge",
         arguments=[gz["clock_bridge"]],
         output="screen",
+    )
+
+    # ------------------------------------------------------------- RGB-D camera
+    # The camera is the `rgbd_camera` sensor of the `camera_stand` model in the world file.
+    # gz topics /camera/{image,depth_image,camera_info,points} -> ROS names below.
+    # Static TF world -> camera_optical_frame: keep in sync with <pose> of camera_stand in the SDF
+    # (camera at x=0.45, y=0, z=0.70 above the table, looking straight down;
+    #  optical z = down, optical x = -y_world, optical y = -x_world  ->  quaternion (0.7071, -0.7071, 0, 0)).
+    cam_cond = IfCondition(LaunchConfiguration("camera"))
+    gzmsg = "gz.msgs" if gz["clock_bridge"].endswith("gz.msgs.Clock") else "ignition.msgs"
+    camera_bridge = Node(
+        package="ros_gz_bridge",
+        executable="parameter_bridge",
+        name="camera_bridge",
+        arguments=[
+            f"/camera/image@sensor_msgs/msg/Image[{gzmsg}.Image",
+            f"/camera/depth_image@sensor_msgs/msg/Image[{gzmsg}.Image",
+            f"/camera/camera_info@sensor_msgs/msg/CameraInfo[{gzmsg}.CameraInfo",
+            f"/camera/points@sensor_msgs/msg/PointCloud2[{gzmsg}.PointCloudPacked",
+        ],
+        remappings=[
+            ("/camera/image", "/camera/color/image_raw"),
+            ("/camera/camera_info", "/camera/color/camera_info"),
+            ("/camera/depth_image", "/camera/depth/image_raw"),
+            ("/camera/points", "/camera/depth/points"),
+        ],
+        parameters=[sim_time],
+        output="screen",
+        condition=cam_cond,
+    )
+    camera_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="camera_static_tf",
+        arguments=["--x", "0.45", "--y", "0.0", "--z", "0.70",
+                   "--qx", "0.7071068", "--qy", "-0.7071068", "--qz", "0.0", "--qw", "0.0",
+                   "--frame-id", "world", "--child-frame-id", "camera_optical_frame"],
+        condition=cam_cond,
+    )
+    object_detector = Node(
+        package=pkg,
+        executable="object_detector.py",
+        name="object_detector",
+        output="screen",
+        parameters=[os.path.join(pkg_share, "config", "perception.yaml"), sim_time],
+        condition=IfCondition(PythonExpression(
+            ["'", LaunchConfiguration("camera"), "' == 'true' and '", LaunchConfiguration("detect"), "' == 'true'"])),
     )
 
     def spawner(name):
@@ -214,6 +265,8 @@ def generate_launch_description():
         world_arg,
         rviz_arg,
         gui_arg,
+        camera_arg,
+        detect_arg,
         spawn_z_arg,
         scene_arg,
         set_gz_path,
@@ -221,6 +274,9 @@ def generate_launch_description():
         rsp,
         gazebo,
         clock_bridge,
+        camera_bridge,
+        camera_tf,
+        object_detector,
         spawn_robot,
         after_spawn,
         after_jsb,

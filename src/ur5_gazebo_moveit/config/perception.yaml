@@ -1,0 +1,19 @@
+# Parameters of scripts/object_detector.py (all lengths in metres, frame "world" = robot base, z = 0 on the table)
+object_detector:
+  ros__parameters:
+    use_sim_time: true
+    color_topic: /camera/color/image_raw
+    depth_topic: /camera/depth/image_raw
+    info_topic: /camera/color/camera_info
+    camera_frame: camera_optical_frame   # overrides the frame_id of the image headers
+    target_frame: world
+    rate_hz: 2.0            # processing rate (the camera itself runs at 10 Hz)
+    table_z: 0.0            # table surface height in `world`
+    min_height: 0.015       # anything higher than this above the table is "an object"
+    roi_x: [0.12, 0.85]     # workspace window on the table (keeps the robot base / stand out)
+    roi_y: [-0.43, 0.43]
+    min_size: 0.015         # footprint limits of a valid object: bigger -> tray / arm, smaller -> noise
+    max_size: 0.12
+    top_band: 0.008         # thickness of the "top face" slice used for the position
+    edge_jump: 0.012        # depth jump between 2 neighbouring pixels that separates two objects
+    min_points: 60

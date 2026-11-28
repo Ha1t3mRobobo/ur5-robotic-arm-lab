@@ -13,6 +13,10 @@
     <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
     <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
     <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+    <!-- Needed for camera sensors (ogre2 = rendering engine used by the RGB-D camera) -->
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
     <gravity>0 0 -9.81</gravity>
     <scene>
       <ambient>0.5 0.5 0.5 1</ambient>
@@ -60,6 +64,42 @@
         <visual name="leg_bl_v"><pose>-0.55 0.4 0.355 0 0 0</pose><geometry><box><size>0.05 0.05 0.71</size></box></geometry><material><ambient>0.3 0.3 0.3 1</ambient><diffuse>0.3 0.3 0.3 1</diffuse></material></visual>
         <collision name="leg_br_c"><pose>-0.55 -0.4 0.355 0 0 0</pose><geometry><box><size>0.05 0.05 0.71</size></box></geometry></collision>
         <visual name="leg_br_v"><pose>-0.55 -0.4 0.355 0 0 0</pose><geometry><box><size>0.05 0.05 0.71</size></box></geometry><material><ambient>0.3 0.3 0.3 1</ambient><diffuse>0.3 0.3 0.3 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <!-- Camera stand + RGB-D camera (eye-to-hand, looking straight down at the table).
+         Model origin = camera optical centre: world (0.45, 0, 1.45)  ==  robot frame (0.45, 0, 0.70).
+         Post stands at the far table edge (x = 0.86), horizontal arm holds the camera above the workspace.
+         Image axes seen from above: image-up = +x (away from robot), image-left = +y.
+         The matching static TF (world -> camera_optical_frame) is published by the launch file:
+         keep the pose / orientation here and there in sync. -->
+    <model name="camera_stand">
+      <static>true</static>
+      <pose>0.45 0 1.45 0 0 0</pose>
+      <link name="link">
+        <!-- base plate, post, arm, camera housing (relative to the camera) -->
+        <collision name="post_c"><pose>0.41 0 -0.315 0 0 0</pose><geometry><box><size>0.04 0.04 0.75</size></box></geometry></collision>
+        <visual name="plate_v"><pose>0.41 0 -0.695 0 0 0</pose><geometry><box><size>0.14 0.14 0.01</size></box></geometry><material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
+        <visual name="post_v"><pose>0.41 0 -0.315 0 0 0</pose><geometry><box><size>0.04 0.04 0.75</size></box></geometry><material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.25 0.25 0.25 1</diffuse></material></visual>
+        <collision name="arm_c"><pose>0.205 0 0.045 0 0 0</pose><geometry><box><size>0.45 0.04 0.03</size></box></geometry></collision>
+        <visual name="arm_v"><pose>0.205 0 0.045 0 0 0</pose><geometry><box><size>0.45 0.04 0.03</size></box></geometry><material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.25 0.25 0.25 1</diffuse></material></visual>
+        <visual name="housing_v"><pose>0 0 0.015 0 0 0</pose><geometry><box><size>0.05 0.09 0.03</size></box></geometry><material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+
+        <!-- RGB-D sensor. gz camera looks along +x; pitch +90 deg makes it look straight down. -->
+        <sensor name="rgbd_camera" type="rgbd_camera">
+          <pose>0 0 0 0 1.5708 0</pose>
+          <topic>camera</topic>
+          <gz_frame_id>camera_optical_frame</gz_frame_id>
+          <update_rate>10</update_rate>
+          <always_on>true</always_on>
+          <visualize>false</visualize>
+          <camera>
+            <horizontal_fov>1.2</horizontal_fov>
+            <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+            <clip><near>0.1</near><far>3.0</far></clip>
+            <depth_camera><clip><near>0.1</near><far>3.0</far></clip></depth_camera>
+          </camera>
+        </sensor>
       </link>
     </model>
 

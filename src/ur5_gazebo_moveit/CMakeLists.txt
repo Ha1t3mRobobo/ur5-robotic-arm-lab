@@ -9,6 +9,8 @@ install(PROGRAMS
   scripts/arm_commander.py
   scripts/pick_place_demo.py
   scripts/experiment_logger.py
+  scripts/object_detection.py
+  scripts/object_detector.py
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

@@ -57,6 +57,13 @@ def main():
         box(frame, "tray_wall_w", (t, d, h), (cx - w / 2 + t / 2, cy, h / 2)),
     ]
 
+    # camera stand (post at the far table edge + arm + camera housing), see model camera_stand in the SDF
+    objs += [
+        box(frame, "camera_post", (0.04, 0.04, 0.75), (0.86, 0.0, 0.385)),
+        box(frame, "camera_arm", (0.45, 0.04, 0.03), (0.655, 0.0, 0.745)),
+        box(frame, "camera_housing", (0.05, 0.09, 0.03), (0.45, 0.0, 0.715)),
+    ]
+
     scene = PlanningScene()
     scene.is_diff = True
     scene.world.collision_objects = objs
@@ -65,7 +72,7 @@ def main():
     fut = cli.call_async(req)
     rclpy.spin_until_future_complete(node, fut, timeout_sec=20.0)
     ok = fut.result() is not None and fut.result().success
-    node.get_logger().info("table + tray added to planning scene" if ok else "FAILED to add objects")
+    node.get_logger().info("table + tray + camera stand added to planning scene" if ok else "FAILED to add objects")
     node.destroy_node()
     rclpy.shutdown()
 

@@ -1,0 +1,18 @@
+Run saved run_2026-11-28_11-30-27
+duration: 14.0 s (sim), 1404 joint_state samples
+
+joint             max |vel|   max |acc|  max |torque|  rms torque
+shoulder_pan          0.831       0.406         0.569       0.145
+shoulder_lift         0.100       0.208        32.960      25.312
+elbow                 0.538       0.692        19.980      15.360
+wrist_1               0.255       0.900         1.194       0.840
+wrist_2               0.543       0.265         0.340       0.121
+wrist_3               0.828       0.404         0.016       0.004
+units: rad/s, rad/s^2, N.m
+
+phases (sim time):
+     0.23 s  open gripper
+     1.74 s  above cube
+     7.50 s  down to cube
+    10.09 s  close gripper
+    11.60 s  lift
