@@ -59,9 +59,8 @@ def main():
 
     # camera stand (post at the far table edge + arm + camera housing), see model camera_stand in the SDF
     objs += [
-        box(frame, "camera_post", (0.04, 0.04, 0.75), (0.86, 0.0, 0.385)),
-        box(frame, "camera_arm", (0.45, 0.04, 0.03), (0.655, 0.0, 0.745)),
-        box(frame, "camera_housing", (0.05, 0.09, 0.03), (0.45, 0.0, 0.715)),
+    box(frame, "camera_post", (0.04, 0.04, 0.66), (0.90, 0.0, 0.34)),
+    box(frame, "camera_housing", (0.06, 0.05, 0.05), (0.88, 0.0, 0.65)),
     ]
 
     scene = PlanningScene()

@@ -67,29 +67,29 @@
       </link>
     </model>
 
-    <!-- Camera stand + RGB-D camera (eye-to-hand, looking straight down at the table).
-         Model origin = camera optical centre: world (0.45, 0, 1.45)  ==  robot frame (0.45, 0, 0.70).
-         Post stands at the far table edge (x = 0.86), horizontal arm holds the camera above the workspace.
-         Image axes seen from above: image-up = +x (away from robot), image-left = +y.
+    <!-- Camera stand + RGB-D camera (eye-to-hand, angled view from the far end of the table).
+         Model origin = camera optical centre: world (0.85, 0, 1.40)  ==  robot frame (0.85, 0, 0.65).
+         It looks toward the robot (-x) and 51.6 deg down (pitch 0.9 rad); optical axis hits the table at x ~ 0.33.
+         The post is BEHIND the camera (x = 0.90), so it never appears in the image.
+         Image axes: image-right = +y, image-up = -x (towards the robot) roughly.
          The matching static TF (world -> camera_optical_frame) is published by the launch file:
          keep the pose / orientation here and there in sync. -->
     <model name="camera_stand">
       <static>true</static>
-      <pose>0.45 0 1.45 0 0 0</pose>
+      <pose>0.85 0 1.40 0 0 0</pose>
       <link name="link">
-        <!-- base plate, post, arm, camera housing (relative to the camera) -->
-        <collision name="post_c"><pose>0.41 0 -0.315 0 0 0</pose><geometry><box><size>0.04 0.04 0.75</size></box></geometry></collision>
-        <visual name="plate_v"><pose>0.41 0 -0.695 0 0 0</pose><geometry><box><size>0.14 0.14 0.01</size></box></geometry><material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
-        <visual name="post_v"><pose>0.41 0 -0.315 0 0 0</pose><geometry><box><size>0.04 0.04 0.75</size></box></geometry><material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.25 0.25 0.25 1</diffuse></material></visual>
-        <collision name="arm_c"><pose>0.205 0 0.045 0 0 0</pose><geometry><box><size>0.45 0.04 0.03</size></box></geometry></collision>
-        <visual name="arm_v"><pose>0.205 0 0.045 0 0 0</pose><geometry><box><size>0.45 0.04 0.03</size></box></geometry><material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.25 0.25 0.25 1</diffuse></material></visual>
-        <visual name="housing_v"><pose>0 0 0.015 0 0 0</pose><geometry><box><size>0.05 0.09 0.03</size></box></geometry><material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+        <!-- relative to the camera: base plate, post (x = +0.05), camera housing -->
+        <visual name="plate_v"><pose>0.05 0 -0.645 0 0 0</pose><geometry><box><size>0.10 0.10 0.01</size></box></geometry><material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material></visual>
+        <collision name="post_c"><pose>0.05 0 -0.31 0 0 0</pose><geometry><box><size>0.04 0.04 0.66</size></box></geometry></collision>
+        <visual name="post_v"><pose>0.05 0 -0.31 0 0 0</pose><geometry><box><size>0.04 0.04 0.66</size></box></geometry><material><ambient>0.25 0.25 0.25 1</ambient><diffuse>0.25 0.25 0.25 1</diffuse></material></visual>
+        <collision name="housing_c"><pose>0.03 0 0 0 0 0</pose><geometry><box><size>0.06 0.05 0.05</size></box></geometry></collision>
+        <visual name="housing_v"><pose>0.03 0 0 0 0 0</pose><geometry><box><size>0.06 0.05 0.05</size></box></geometry><material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
 
-        <!-- RGB-D sensor. gz camera looks along +x; pitch +90 deg makes it look straight down. -->
+        <!-- RGB-D sensor. gz camera looks along +x: yaw 180 deg -> looks toward -x, pitch +0.9 rad -> looks down. -->
         <sensor name="rgbd_camera" type="rgbd_camera">
-          <pose>0 0 0 0 1.5708 0</pose>
+          <pose>0 0 0 0 0.9 3.14159265</pose>
           <topic>camera</topic>
-          <gz_frame_id>camera_optical_frame</gz_frame_id>
+          <gz_frame_id>camera_link</gz_frame_id>
           <update_rate>10</update_rate>
           <always_on>true</always_on>
           <visualize>false</visualize>

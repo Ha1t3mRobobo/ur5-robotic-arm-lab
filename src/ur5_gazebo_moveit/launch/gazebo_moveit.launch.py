@@ -168,13 +168,21 @@ def generate_launch_description():
         output="screen",
         condition=cam_cond,
     )
-    camera_tf = Node(
+    camera_link_tf = Node(
         package="tf2_ros",
         executable="static_transform_publisher",
-        name="camera_static_tf",
-        arguments=["--x", "0.45", "--y", "0.0", "--z", "0.70",
-                   "--qx", "0.7071068", "--qy", "-0.7071068", "--qz", "0.0", "--qw", "0.0",
-                   "--frame-id", "world", "--child-frame-id", "camera_optical_frame"],
+        name="camera_link_static_tf",
+        arguments=["--x", "0.85", "--y", "0.0", "--z", "0.65",
+                "--qx", "-0.4349655", "--qy", "0.0", "--qz", "0.9004471", "--qw", "0.0",
+                "--frame-id", "world", "--child-frame-id", "camera_link"],
+        condition=cam_cond,
+    )
+    camera_optical_tf = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="camera_optical_static_tf",
+        arguments=["--qx", "-0.5", "--qy", "0.5", "--qz", "-0.5", "--qw", "0.5",
+                "--frame-id", "camera_link", "--child-frame-id", "camera_optical_frame"],
         condition=cam_cond,
     )
     object_detector = Node(
@@ -275,7 +283,8 @@ def generate_launch_description():
         gazebo,
         clock_bridge,
         camera_bridge,
-        camera_tf,
+        camera_link_tf,
+        camera_optical_tf,
         object_detector,
         spawn_robot,
         after_spawn,
