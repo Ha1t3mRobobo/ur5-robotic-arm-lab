@@ -111,3 +111,19 @@ everything higher than 1.5 cm above the table inside the workspace ROI -> blobs 
 centre / yaw / footprint, colour from the hue. The tray (too big) and the robot arm are rejected by the size filter.
 Limits: move the arm out of the camera view before detecting (home pose is fine); objects touching each other merge into one blob.
 `test/synth_detection_test.py` checks the detector offline on a synthetic render of the world (no ROS/Gazebo needed).
+
+## Commander UI (point-and-click)
+`scripts/commander_ui.py` — a Qt window with the robot in 3D, a translucent **workspace box** (the only region where goals
+are accepted), the depth-camera cloud, the detected objects and the camera image. You set a goal by **touching a point**.
+```bash
+sudo apt install python3-pyqt5 python3-pyqtgraph python3-opengl
+ros2 run ur5_gazebo_moveit commander_ui.py            # simulation running (gazebo_moveit.launch.py)
+ros2 run ur5_gazebo_moveit commander_ui.py --demo     # no ROS: fake robot + synthetic camera
+```
+Left click in the 3D view (drag = rotate, wheel = zoom, middle/right drag = pan) or in the camera image. 3D view, *Surface*
+mode: detected object under the cursor, else the depth-cloud point, else the table; *Plane* mode: where the ray crosses a
+horizontal plane of the chosen height. Camera image: the pixel is back-projected with the depth image. Goal = picked point +
+"height above point", gripper pointing down. Buttons: Move to goal (optionally straight line), Home, gripper angle / Open /
+Close, speed slider, **STOP** (Esc). Box limits, colour and alpha are editable (`--ws x0 y0 z0 x1 y1 z1` or `WS_*` in the file).
+Files: `commander_ui.py` (window), `ui_viewer3d.py` (3D + image widgets), `ui_robot_model.py` (URDF forward kinematics + STL),
+`ui_geometry.py` (picking maths), `ui_ros_bridge.py` (ROS side), `ui_bridge.py` (interface + demo bridge).

@@ -11,6 +11,12 @@ install(PROGRAMS
   scripts/experiment_logger.py
   scripts/object_detection.py
   scripts/object_detector.py
+  scripts/commander_ui.py
+  scripts/ui_geometry.py
+  scripts/ui_robot_model.py
+  scripts/ui_viewer3d.py
+  scripts/ui_bridge.py
+  scripts/ui_ros_bridge.py
   DESTINATION lib/${PROJECT_NAME})
 
 ament_package()

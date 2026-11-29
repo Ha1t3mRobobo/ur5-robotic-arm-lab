@@ -77,6 +77,7 @@ class ArmCommander(Node):
         self._grip = ActionClient(self, FollowJointTrajectory, GRIPPER_ACTION)
         self._arm = ActionClient(self, FollowJointTrajectory, ARM_ACTION)
         self._cart = self.create_client(GetCartesianPath, "/compute_cartesian_path")
+        self._active = None          # goal handle currently executing (see cancel())
 
     # ------------------------------------------------------------------ helpers
     def _wait(self, fut, timeout=60.0):
@@ -91,7 +92,17 @@ class ArmCommander(Node):
         if handle is None or not handle.accepted:
             self.get_logger().error(f"{name}: goal rejected")
             return None
-        return self._wait(handle.get_result_async(), 120.0)
+        self._active = handle
+        try:
+            return self._wait(handle.get_result_async(), 120.0)
+        finally:
+            self._active = None
+
+    def cancel(self):
+        """Cancel the motion that is currently executing (safe to call from another thread)."""
+        h = self._active
+        if h is not None:
+            h.cancel_goal_async()
 
     # ------------------------------------------------------------------ arm
     def move_to_pose(self, x, y, z, roll=0.0, pitch=math.pi / 2, yaw=0.0, linear=False):
