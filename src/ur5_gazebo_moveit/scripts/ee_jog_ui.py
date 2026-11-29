@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Small control panel for the end effector (the "ball" you drag in RViz) - real-time, no 3D view.
+
+  ros2 run ur5_gazebo_moveit ee_jog_ui.py
+
+Look at the robot in RViz / Gazebo; use this window to move the gripper tip.
+
+* X / Y / Z / yaw sliders (or the -/+ buttons, hold them to keep jogging) set the TARGET of the tip.
+* "Live follow" ON : the robot follows the target continuously while you move the sliders.
+                     Every 50 ms the tip setpoint is advanced toward the target (speed-limited),
+                     MoveIt's /compute_ik gives the joints (seeded with the last command, collision-aware),
+                     and a short trajectory is streamed to the arm controller. No re-planning.
+* "Live follow" OFF: sliders only set the target; "Go (planned)" runs a normal MoveIt plan + execute.
+* Live follow needs the gripper to already point down (use "Ready pose" or "Go (planned)" once).
+* The target is limited to the workspace box (WS_LO / WS_HI below, or --ws x0 y0 z0 x1 y1 z1).
+* STOP (Esc) freezes the arm immediately.
+"""
+import argparse
+import math
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+try:                                                   # the window logic can be imported without ROS (tests)
+    import rclpy
+    from builtin_interfaces.msg import Duration as DurationMsg
+    from moveit_msgs.msg import RobotState
+    from moveit_msgs.srv import GetPositionFK, GetPositionIK
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    from rclpy.parameter import Parameter
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+    from sensor_msgs.msg import JointState
+    from tf2_ros import Buffer, TransformListener
+    from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+    from vision_msgs.msg import Detection3DArray
+    HAVE_ROS = True
+except ImportError:                                    # pragma: no cover
+    HAVE_ROS = False
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+# ---- things you may want to change ---------------------------------------------------------------------
+WS_LO = (0.20, -0.40, 0.02)       # allowed region of the tip (robot frame, metres): x, y, z minimum
+WS_HI = (0.70, 0.40, 0.40)        #                                                  x, y, z maximum
+READY = (0.45, 0.0, 0.25, 0.0)    # "Ready pose": x, y, z, yaw  (gripper pointing down)
+V_MAX = 0.30                      # tip speed at 100 % [m/s]
+YAW_MAX = 1.5                     # yaw speed at 100 % [rad/s]
+MAX_JOINT_JUMP = 0.35             # [rad] per 50 ms cycle; a bigger IK jump stops live mode (safety)
+TICK = 0.05                       # control period [s]
+GRIPPER_MAX = 0.804
+# ----------------------------------------------------------------------------------------------------------
+ARM_JOINTS = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
+              "wrist_1_joint", "wrist_2_joint", "wrist_3_joint"]
+GRIPPER_JOINT = "robotiq_85_left_knuckle_joint"
+ARM_TOPIC = "/arm_planning_group_controller/joint_trajectory"
+GRIPPER_TOPIC = "/robotiq_85_gripper_planning_group_controller/joint_trajectory"
+BASE_FRAME, TIP_LINK, ARM_GROUP = "world", "robotiq_85_tcp", "arm_planning_group"
+
+
+# ===================================================================================== maths
+def quat_to_R(x, y, z, w):
+    n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def top_down_R(yaw):
+    """Tip frame with its x (approach) axis pointing down, rotated by yaw about the vertical."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    Rz = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    Ry = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])           # pitch +90 deg
+    return Rz @ Ry
+
+
+def R_to_quat(R):
+    t = np.trace(R)
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        return ((R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s, 0.25 * s)
+    i = int(np.argmax(np.diag(R)))
+    j, k = (i + 1) % 3, (i + 2) % 3
+    s = math.sqrt(R[i, i] - R[j, j] - R[k, k] + 1.0) * 2
+    q = [0.0] * 4
+    q[i] = 0.25 * s
+    q[j] = (R[j, i] + R[i, j]) / s
+    q[k] = (R[k, i] + R[i, k]) / s
+    q[3] = (R[k, j] - R[j, k]) / s
+    return tuple(q)
+
+
+def yaw_of_top_down(R):
+    return math.atan2(-R[0, 1], R[1, 1])
+
+
+def top_down_error(R):
+    """Angle [rad] between the tip orientation and the closest top-down orientation."""
+    Rd = top_down_R(yaw_of_top_down(R))
+    return math.acos(max(-1.0, min(1.0, (np.trace(Rd.T @ R) - 1) / 2)))
+
+
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+# ===================================================================================== controller (no ROS, no Qt)
+class JogController:
+    """Turns "target tip pose" into a stream of small, speed-limited joint commands.
+
+    backend interface:  state() -> dict(q, tcp, age, move_group, dets)
+                        request_ik(xyz, yaw, seed_q, callback)   callback(solution dict | None)
+                        publish_arm(q6, seconds)   publish_gripper(angle, seconds)   hold()
+    """
+
+    def __init__(self, backend, ws_lo=WS_LO, ws_hi=WS_HI):
+        self.b = backend
+        self.ws_lo, self.ws_hi = np.array(ws_lo, float), np.array(ws_hi, float)
+        self.lock = threading.Lock()
+        self.target = np.array([0.45, 0.0, 0.25])
+        self.target_yaw = 0.0
+        self.speed = 0.3
+        self.live = False
+        self.cmd = None                  # current setpoint (xyz, yaw) and last commanded joints
+        self.cmd_yaw = 0.0
+        self.q_cmd = None
+        self.inflight = False
+        self.status = ("info", "ready")
+        self.fails = 0
+        self.at_target = True
+
+    # ------------------------------------------------------------ target
+    def clamp(self, xyz):
+        return np.minimum(np.maximum(np.asarray(xyz, float), self.ws_lo), self.ws_hi)
+
+    def set_target(self, xyz=None, yaw=None):
+        with self.lock:
+            if xyz is not None:
+                self.target = self.clamp(xyz)
+            if yaw is not None:
+                self.target_yaw = wrap(float(yaw))
+
+    def get_target(self):
+        with self.lock:
+            return self.target.copy(), self.target_yaw
+
+    def sync(self):
+        """target := where the tip is now.  Returns False if the pose is unknown."""
+        st = self.b.state()
+        if st["tcp"] is None:
+            self.status = ("err", "tip pose unknown (no TF / joint_states yet)")
+            return False
+        T = st["tcp"]
+        self.set_target(T[:3, 3], yaw_of_top_down(T[:3, :3]))
+        return True
+
+    # ------------------------------------------------------------ live mode
+    def set_live(self, on):
+        if not on:
+            self.live = False
+            self.inflight = False
+            self.status = ("info", "live follow off")
+            return True, ""
+        st = self.b.state()
+        if st["age"] is None or st["age"] > 0.5:
+            return False, "no fresh /joint_states"
+        if st["tcp"] is None:
+            return False, ("tip pose unknown - TF said: " + (st.get("tf_err") or "nothing yet")
+                           + "  | /compute_fk gave no pose either")
+        err = top_down_error(st["tcp"][:3, :3])
+        if err > 0.25:
+            return False, (f"gripper is not pointing down ({math.degrees(err):.0f}° off): "
+                           "press 'Ready pose' (or 'Go (planned)') first")
+        T = st["tcp"]
+        self.sync()
+        self.cmd = T[:3, 3].copy()
+        self.cmd_yaw = yaw_of_top_down(T[:3, :3])
+        self.q_cmd = {n: st["q"][n] for n in ARM_JOINTS if n in st["q"]}
+        if len(self.q_cmd) != 6:
+            return False, "arm joint states incomplete"
+        self.inflight, self.fails, self.live = False, 0, True
+        self.status = ("ok", "live follow ON")
+        return True, ""
+
+    def stop(self):
+        self.live = False
+        self.inflight = False
+        self.b.hold()
+        self.status = ("warn", "STOP")
+
+    # ------------------------------------------------------------ cycle (called every TICK from the backend)
+    def tick(self, dt=TICK):
+        if not self.live or self.inflight:
+            return
+        st = self.b.state()
+        if st["age"] is None or st["age"] > 0.5:
+            self.status = ("err", "joint_states stale - live follow paused")
+            return
+        target, tyaw = self.get_target()
+        d = target - self.cmd
+        dist = float(np.linalg.norm(d))
+        dyaw = wrap(tyaw - self.cmd_yaw)
+        if dist < 1e-5 and abs(dyaw) < 1e-4:
+            if not self.at_target:
+                self.at_target = True
+                self.status = ("ok", "at target")
+            return
+        self.at_target = False
+        step = V_MAX * self.speed * dt
+        new = target if dist <= step else self.cmd + d / dist * step
+        ystep = YAW_MAX * self.speed * dt
+        nyaw = self.cmd_yaw + max(-ystep, min(ystep, dyaw))
+        self.inflight = True
+        seed = dict(st["q"])
+        seed.update(self.q_cmd)
+        self.b.request_ik(new, nyaw, seed, lambda sol, n=new, y=nyaw: self._on_ik(sol, n, y))
+
+    def _on_ik(self, sol, new, nyaw):
+        self.inflight = False
+        if not self.live:
+            return
+        if sol is None or any(n not in sol for n in ARM_JOINTS):
+            self.fails += 1
+            self.status = ("warn", "target not reachable (IK failed) - move it back")
+            return
+        dq = max(abs(sol[n] - self.q_cmd[n]) for n in ARM_JOINTS)
+        if dq > MAX_JOINT_JUMP:
+            self.stop()
+            self.status = ("err", f"IK jumped {dq:.2f} rad in one step - live follow stopped for safety")
+            return
+        self.fails = 0
+        self.b.publish_arm([sol[n] for n in ARM_JOINTS], max(0.1, dq / 1.5))
+        self.cmd, self.cmd_yaw = np.asarray(new, float), nyaw
+        self.q_cmd = {n: sol[n] for n in ARM_JOINTS}
+        self.status = ("ok", "following")
+
+
+# ===================================================================================== ROS backend
+if HAVE_ROS:
+    class JogNode(Node):
+        def __init__(self):
+            super().__init__("ee_jog_ui", parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)])
+            self.lock = threading.Lock()
+            self.q, self.q_time, self.dets, self.det_time = {}, None, [], None
+            self.create_subscription(JointState, "/joint_states", self._on_js, qos_profile_sensor_data)
+            self.create_subscription(Detection3DArray, "/detected_objects", self._on_det, 10)
+            self.tf_buffer = Buffer()
+            self.tf_listener = TransformListener(self.tf_buffer, self)
+            self.arm_pub = self.create_publisher(JointTrajectory, ARM_TOPIC, 10)
+            self.grip_pub = self.create_publisher(JointTrajectory, GRIPPER_TOPIC, 10)
+            self.ik = self.create_client(GetPositionIK, "/compute_ik")
+            self.fk = self.create_client(GetPositionFK, "/compute_fk")
+            self.fk_T, self.fk_time, self._fk_busy, self.tf_err = None, 0.0, False, ""
+            self.create_timer(0.1, self._poll_fk)
+
+        def _poll_fk(self):
+            """Fallback for the tip pose when TF does not have it: ask MoveIt (forward kinematics of the joint states)."""
+            if self._fk_busy or not self.fk.service_is_ready():
+                return
+            with self.lock:
+                q = dict(self.q)
+            if not all(n in q for n in ARM_JOINTS):
+                return
+            req = GetPositionFK.Request()
+            req.header.frame_id = BASE_FRAME
+            req.fk_link_names = [TIP_LINK]
+            js = JointState()
+            js.name, js.position = list(q.keys()), [float(v) for v in q.values()]
+            req.robot_state = RobotState(joint_state=js)
+            self._fk_busy = True
+
+            def done(f):
+                self._fk_busy = False
+                res = f.result()
+                if res is None or res.error_code.val != 1 or not res.pose_stamped:
+                    return
+                p = res.pose_stamped[0].pose
+                T = np.eye(4)
+                T[:3, :3] = quat_to_R(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w)
+                T[:3, 3] = (p.position.x, p.position.y, p.position.z)
+                self.fk_T, self.fk_time = T, time.time()
+            self.fk.call_async(req).add_done_callback(done)
+
+        def _on_js(self, msg):
+            with self.lock:
+                for n, p in zip(msg.name, msg.position):
+                    self.q[n] = p
+                self.q_time = time.time()
+
+        def _on_det(self, msg):
+            dets = []
+            for d in msg.detections:
+                c, sz = d.bbox.center.position, d.bbox.size
+                dets.append(dict(name=d.id or "object", center=(c.x, c.y, c.z), size=(sz.x, sz.y, sz.z)))
+            with self.lock:
+                self.dets, self.det_time = dets, time.time()
+
+    class RosBackend:
+        def __init__(self, speed=0.3):
+            if not rclpy.ok():
+                rclpy.init()
+            self.node = JogNode()
+            from arm_commander import ArmCommander
+            self.cmd = ArmCommander(speed=speed)             # used for planned moves / home (worker thread)
+            self.controller = None
+            self.exec = SingleThreadedExecutor()
+            self.exec.add_node(self.node)
+            self.node.create_timer(TICK, self._tick)
+            threading.Thread(target=self.exec.spin, daemon=True).start()
+            self.busy = False
+            self.on_done = None                              # callback(ok, text) set by the window
+
+        def _tick(self):
+            if self.controller is not None:
+                self.controller.tick(TICK)
+
+        # ---- interface used by JogController / window
+        def state(self):
+            n = self.node
+            with n.lock:
+                q, age = dict(n.q), (None if n.q_time is None else time.time() - n.q_time)
+                dets = list(n.dets) if (n.det_time and time.time() - n.det_time < 3.0) else []
+            T, src = None, "none"
+            try:
+                tf = n.tf_buffer.lookup_transform(BASE_FRAME, TIP_LINK, Time())
+                t, r = tf.transform.translation, tf.transform.rotation
+                T = np.eye(4)
+                T[:3, :3] = quat_to_R(r.x, r.y, r.z, r.w)
+                T[:3, 3] = (t.x, t.y, t.z)
+                src = "TF"
+            except Exception as e:                           # noqa: BLE001
+                n.tf_err = str(e)
+            if T is None and n.fk_T is not None and time.time() - n.fk_time < 0.5:
+                T, src = n.fk_T, "FK"                        # TF unavailable: tip pose from MoveIt's forward kinematics
+            if T is None:
+                n.get_logger().warn(f"tip pose unavailable: TF {BASE_FRAME} -> {TIP_LINK} failed ({n.tf_err}); "
+                                    f"/compute_fk ready={n.fk.service_is_ready()}", throttle_duration_sec=3.0)
+            return dict(q=q, tcp=T, tip_src=src, tf_err=n.tf_err, age=age, dets=dets, move_group=self.cmd._move.server_is_ready(),
+                        ik_ready=n.ik.service_is_ready(), busy=self.busy)
+
+        def request_ik(self, xyz, yaw, seed_q, cb):
+            n = self.node
+            if not n.ik.service_is_ready():
+                cb(None)
+                return
+            req = GetPositionIK.Request()
+            r = req.ik_request
+            r.group_name, r.ik_link_name, r.avoid_collisions = ARM_GROUP, TIP_LINK, True
+            r.timeout = DurationMsg(sec=0, nanosec=40_000_000)
+            r.pose_stamped.header.frame_id = BASE_FRAME
+            p = r.pose_stamped.pose
+            p.position.x, p.position.y, p.position.z = (float(v) for v in xyz)
+            p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w = R_to_quat(top_down_R(yaw))
+            js = JointState()
+            js.name, js.position = list(seed_q.keys()), [float(v) for v in seed_q.values()]
+            r.robot_state = RobotState(joint_state=js)
+
+            def done(f):
+                res = f.result()
+                if res is None or res.error_code.val != 1:
+                    cb(None)
+                else:
+                    cb(dict(zip(res.solution.joint_state.name, res.solution.joint_state.position)))
+            n.ik.call_async(req).add_done_callback(done)
+
+        def _traj(self, pub, names, pos, secs):
+            m = JointTrajectory()
+            m.joint_names = list(names)
+            pt = JointTrajectoryPoint()
+            pt.positions = [float(v) for v in pos]
+            pt.time_from_start = DurationMsg(sec=int(secs), nanosec=int((secs % 1) * 1e9))
+            m.points.append(pt)
+            pub.publish(m)
+
+        def publish_arm(self, q6, secs):
+            self._traj(self.node.arm_pub, ARM_JOINTS, q6, secs)
+
+        def publish_gripper(self, angle, secs=0.3):
+            self._traj(self.node.grip_pub, [GRIPPER_JOINT], [max(0.0, min(GRIPPER_MAX, angle))], secs)
+
+        def hold(self):
+            st = self.state()
+            if all(n in st["q"] for n in ARM_JOINTS):
+                self.publish_arm([st["q"][n] for n in ARM_JOINTS], 0.3)
+            self.cmd.cancel()
+
+        # ---- planned motions (MoveIt) in a worker thread
+        def _run(self, label, fn):
+            if self.busy:
+                return False
+            self.busy = True
+
+            def work():
+                ok, err = False, ""
+                try:
+                    ok = bool(fn())
+                except Exception as e:                       # noqa: BLE001
+                    err = f" ({e})"
+                self.busy = False
+                if self.on_done:
+                    self.on_done(ok, label + err)
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        def plan_move(self, xyz, yaw, speed, linear=False):
+            def go():
+                self.cmd.speed = speed
+                return self.cmd.move_to_pose(float(xyz[0]), float(xyz[1]), float(xyz[2]), 0.0, math.pi / 2, yaw, linear=linear)
+            return self._run(f"planned move to ({xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f})", go)
+
+        def go_home(self):
+            return self._run("home", self.cmd.go_home)
+
+        def shutdown(self):
+            try:
+                self.cmd.cancel()
+                self.exec.shutdown()
+                self.node.destroy_node()
+                self.cmd.destroy_node()
+            finally:
+                if rclpy.ok():
+                    rclpy.shutdown()
+
+
+# ===================================================================================== window
+class AxisRow(QtCore.QObject):
+    """label | - | slider | + | spinbox  (slider in integer 1/scale units)."""
+    changed = QtCore.pyqtSignal(float)
+
+    def __init__(self, name, lo, hi, val, scale, unit, decimals, step_fn):
+        super().__init__()
+        self.scale = scale
+        self.label = QtWidgets.QLabel(name)
+        self.label.setMinimumWidth(34)
+        self.minus, self.plus = QtWidgets.QToolButton(), QtWidgets.QToolButton()
+        for b, t in ((self.minus, "–"), (self.plus, "+")):
+            b.setText(t)
+            b.setAutoRepeat(True)
+            b.setAutoRepeatDelay(300)
+            b.setAutoRepeatInterval(70)
+            b.setMinimumWidth(30)
+        self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.spin = QtWidgets.QDoubleSpinBox()
+        self.spin.setDecimals(decimals)
+        self.spin.setSuffix(unit)
+        self.spin.setSingleStep(1.0 / scale)
+        self.set_range(lo, hi)
+        self.set_value(val)
+        self.step_fn = step_fn
+        self.slider.valueChanged.connect(lambda v: self._user(v / scale))
+        self.spin.valueChanged.connect(self._user)
+        self.minus.clicked.connect(lambda: self._user(self.spin.value() - self.step_fn()))
+        self.plus.clicked.connect(lambda: self._user(self.spin.value() + self.step_fn()))
+
+    def set_range(self, lo, hi):
+        self.spin.setRange(lo, hi)
+        self.slider.setRange(int(round(lo * self.scale)), int(round(hi * self.scale)))
+
+    def set_value(self, v):                       # programmatic: no signal
+        for w in (self.slider, self.spin):
+            w.blockSignals(True)
+        self.spin.setValue(v)
+        self.slider.setValue(int(round(v * self.scale)))
+        for w in (self.slider, self.spin):
+            w.blockSignals(False)
+
+    def _user(self, v):
+        v = max(self.spin.minimum(), min(self.spin.maximum(), v))
+        self.set_value(v)
+        self.changed.emit(v)
+
+    def add_to(self, grid, row):
+        for c, w in enumerate((self.label, self.minus, self.slider, self.plus, self.spin)):
+            grid.addWidget(w, row, c)
+        grid.setColumnStretch(2, 1)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    LEVEL = {"ok": "#43a047", "info": "#9e9e9e", "warn": "#fb8c00", "err": "#e53935"}
+
+    def __init__(self, ctrl, backend):
+        super().__init__()
+        self.c, self.b = ctrl, backend
+        self.setWindowTitle("End-effector jog")
+        self.busy = False
+        lo, hi = ctrl.ws_lo, ctrl.ws_hi
+        root = QtWidgets.QWidget()
+        self.setCentralWidget(root)
+        lay = QtWidgets.QVBoxLayout(root)
+
+        # ---- status
+        self.leds = QtWidgets.QLabel()
+        self.now_label = QtWidgets.QLabel("tip now: –")
+        self.now_label.setStyleSheet("font-family: monospace;")
+        self.status_label = QtWidgets.QLabel("")
+        self.status_label.setWordWrap(True)
+        lay.addWidget(self.leds)
+        lay.addWidget(self.now_label)
+
+        # ---- target
+        g = QtWidgets.QGroupBox("End-effector target  (robot base frame, z = 0 on the table)")
+        grid = QtWidgets.QGridLayout(g)
+        t, yaw = ctrl.get_target()
+        self.step_combo = QtWidgets.QComboBox()
+        self.step_combo.addItems(["1 mm", "5 mm", "1 cm", "5 cm"])
+        self.step_combo.setCurrentIndex(2)
+        step = lambda: (0.001, 0.005, 0.01, 0.05)[self.step_combo.currentIndex()]
+        self.rows = [AxisRow(n, lo[i], hi[i], t[i], 1000, " m", 3, step) for i, n in enumerate("XYZ")]
+        self.yaw_row = AxisRow("yaw", -180, 180, math.degrees(yaw), 1, " °", 0, lambda: 5.0)
+        for i, r in enumerate(self.rows + [self.yaw_row]):
+            r.add_to(grid, i)
+        for i, r in enumerate(self.rows):
+            r.changed.connect(lambda v, i=i: self._axis(i, v))
+        self.yaw_row.changed.connect(lambda v: self.c.set_target(yaw=math.radians(v)))
+        grid.addWidget(QtWidgets.QLabel("± step"), 4, 0)
+        grid.addWidget(self.step_combo, 4, 2)
+        self.err_label = QtWidgets.QLabel("")
+        grid.addWidget(self.err_label, 4, 4)
+        lay.addWidget(g)
+
+        # ---- live / go
+        self.live_box = QtWidgets.QCheckBox("Live follow  (real-time)")
+        self.live_box.setStyleSheet("font-weight:bold; font-size:14px;")
+        self.live_box.toggled.connect(self._live_toggled)
+        self.b_sync = QtWidgets.QPushButton("Sync to robot")
+        self.b_go = QtWidgets.QPushButton("Go (planned)")
+        self.b_ready = QtWidgets.QPushButton("Ready pose")
+        self.b_home = QtWidgets.QPushButton("Home")
+        self.b_stop = QtWidgets.QPushButton("STOP  (Esc)")
+        self.b_stop.setStyleSheet("background:#c62828; color:white; font-weight:bold; padding:8px;")
+        self.b_sync.clicked.connect(self._sync)
+        self.b_go.clicked.connect(self._go)
+        self.b_ready.clicked.connect(self._ready)
+        self.b_home.clicked.connect(lambda: self._planned(self.b.go_home()))
+        self.b_stop.clicked.connect(self._stop)
+        row = QtWidgets.QGridLayout()
+        row.addWidget(self.live_box, 0, 0, 1, 3)
+        row.addWidget(self.b_sync, 1, 0)
+        row.addWidget(self.b_go, 1, 1)
+        row.addWidget(self.b_ready, 1, 2)
+        row.addWidget(self.b_home, 2, 0)
+        row.addWidget(self.b_stop, 2, 1, 1, 2)
+        lay.addLayout(row)
+        lay.addWidget(self.status_label)
+
+        # ---- speed
+        sp = QtWidgets.QHBoxLayout()
+        self.speed = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.speed.setRange(5, 100)
+        self.speed.setValue(30)
+        self.speed_label = QtWidgets.QLabel()
+        self.speed.valueChanged.connect(self._speed)
+        sp.addWidget(QtWidgets.QLabel("speed"))
+        sp.addWidget(self.speed, 1)
+        sp.addWidget(self.speed_label)
+        lay.addLayout(sp)
+        self._speed(30)
+
+        # ---- gripper
+        gg = QtWidgets.QGroupBox("Gripper  (0 = open, 0.804 = closed)")
+        gl = QtWidgets.QGridLayout(gg)
+        self.grip = AxisRow("angle", 0.0, GRIPPER_MAX, 0.0, 1000, " rad", 3, lambda: 0.05)
+        self.grip.add_to(gl, 0)
+        self.grip.changed.connect(self._grip_changed)
+        b_open, b_close = QtWidgets.QPushButton("Open"), QtWidgets.QPushButton("Close")
+        b_open.clicked.connect(lambda: self._grip_set(0.0))
+        b_close.clicked.connect(lambda: self._grip_set(GRIPPER_MAX))
+        gl.addWidget(b_open, 1, 0, 1, 3)
+        gl.addWidget(b_close, 1, 3, 1, 2)
+        lay.addWidget(gg)
+        self._grip_pending = None
+        self._grip_timer = QtCore.QTimer(interval=50, timeout=self._grip_send)
+
+        # ---- objects from the camera
+        og = QtWidgets.QGroupBox("Objects seen by the camera")
+        ol = QtWidgets.QHBoxLayout(og)
+        self.obj_combo = QtWidgets.QComboBox()
+        self.obj_combo.setMinimumWidth(130)
+        self.obj_lift = QtWidgets.QDoubleSpinBox()
+        self.obj_lift.setRange(0.0, 0.4)
+        self.obj_lift.setSingleStep(0.01)
+        self.obj_lift.setDecimals(2)
+        self.obj_lift.setValue(0.10)
+        self.obj_lift.setPrefix("above ")
+        self.obj_lift.setSuffix(" m")
+        b_obj = QtWidgets.QPushButton("Target = object")
+        b_obj.clicked.connect(self._to_object)
+        ol.addWidget(self.obj_combo, 1)
+        ol.addWidget(self.obj_lift)
+        ol.addWidget(b_obj)
+        lay.addWidget(og)
+        self._obj_names = None
+
+        self.log = QtWidgets.QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(200)
+        self.log.setFixedHeight(90)
+        lay.addWidget(self.log)
+
+        QtWidgets.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self._stop)
+        self.b.on_done = lambda ok, txt: QtCore.QMetaObject.invokeMethod(
+            self, "_planned_done", QtCore.Qt.QueuedConnection, QtCore.Q_ARG(bool, ok), QtCore.Q_ARG(str, txt))
+        self._timer = QtCore.QTimer(interval=50, timeout=self._refresh)
+        self._timer.start()
+        self.sync_at_start = QtCore.QTimer(singleShot=True, interval=1500, timeout=self._sync_silent)
+        self.sync_at_start.start()
+
+    # ------------------------------------------------------------------ helpers
+    def _log(self, text):
+        self.log.appendPlainText(time.strftime("%H:%M:%S  ") + text)
+
+    def _show_target(self):
+        t, yaw = self.c.get_target()
+        for r, v in zip(self.rows, t):
+            r.set_value(float(v))
+        self.yaw_row.set_value(math.degrees(yaw))
+
+    # ------------------------------------------------------------------ actions
+    def _axis(self, i, v):
+        t, _ = self.c.get_target()
+        t[i] = v
+        self.c.set_target(xyz=t)
+
+    def _speed(self, v):
+        self.c.speed = v / 100.0
+        self.speed_label.setText(f"{v} %  ({V_MAX * v / 100.0 * 100:.0f} cm/s)")
+
+    def _sync_silent(self):
+        if self.c.sync():
+            self._show_target()
+
+    def _sync(self):
+        if self.c.sync():
+            self._show_target()
+            self._log("target synced to the robot")
+        else:
+            self._log(self.c.status[1])
+
+    def _live_toggled(self, on):
+        ok, msg = self.c.set_live(on)
+        if on and not ok:
+            self.live_box.blockSignals(True)
+            self.live_box.setChecked(False)
+            self.live_box.blockSignals(False)
+            self._log("live follow refused: " + msg)
+            self.c.status = ("err", msg)
+        elif on:
+            self._show_target()
+            self._log("live follow ON (target synced to the robot)")
+        else:
+            self._log("live follow OFF")
+
+    def _stop(self):
+        self.c.stop()
+        self.live_box.blockSignals(True)
+        self.live_box.setChecked(False)
+        self.live_box.blockSignals(False)
+        self._log("STOP")
+
+    def _planned(self, started):
+        if started:
+            self.live_box.setChecked(False)
+            self.busy = True
+        else:
+            self._log("busy: wait for the current motion or press STOP")
+
+    def _go(self):
+        t, yaw = self.c.get_target()
+        self.live_box.setChecked(False)
+        self._planned(self.b.plan_move(t, yaw, self.speed.value() / 100.0))
+
+    def _ready(self):
+        x, y, z, yaw = READY
+        self.c.set_target(xyz=(x, y, z), yaw=yaw)
+        self._show_target()
+        self._go()
+
+    @QtCore.pyqtSlot(bool, str)
+    def _planned_done(self, ok, text):
+        self.busy = False
+        self.c.status = ("ok", "planned move finished") if ok else ("err", "planned move failed")
+        self._log(("done: " if ok else "FAILED: ") + text)
+        if self.c.sync():
+            self._show_target()
+
+    def _grip_changed(self, v):
+        self._grip_pending = v
+        if not self._grip_timer.isActive():
+            self._grip_timer.start()
+
+    def _grip_set(self, v):
+        self.grip.set_value(v)
+        self._grip_changed(v)
+
+    def _grip_send(self):
+        if self._grip_pending is None:
+            self._grip_timer.stop()
+            return
+        self.b.publish_gripper(self._grip_pending, 0.3)
+        self._grip_pending = None
+
+    def _to_object(self):
+        name = self.obj_combo.currentText()
+        for d in self.b.state()["dets"]:
+            if d["name"] == name:
+                c = np.array(d["center"]) + [0, 0, self.obj_lift.value()]
+                self.c.set_target(xyz=c)
+                self._show_target()
+                self._log(f"target = {name} + {self.obj_lift.value():.2f} m"
+                          + ("" if np.allclose(self.c.get_target()[0], c) else "  (clipped to the workspace box)"))
+                return
+        self._log("object not visible any more")
+
+    # ------------------------------------------------------------------ periodic refresh
+    def _refresh(self):
+        st = self.b.state()
+
+        def led(txt, ok):
+            return f'<span style="color:{"#43a047" if ok else "#e53935"}">●</span> {txt}  '
+        self.leds.setText(led("joint_states", st["age"] is not None and st["age"] < 1.0) + led("move_group", st["move_group"])
+                          + led("IK", st["ik_ready"]) + led(f'tip pose ({st.get("tip_src", "TF")})', st["tcp"] is not None)
+                          + led(f'objects ({len(st["dets"])})', bool(st["dets"])))
+        T = st["tcp"]
+        if T is not None:
+            p = T[:3, 3]
+            t, _ = self.c.get_target()
+            err = float(np.linalg.norm(t - p)) * 1000
+            self.now_label.setText(f"tip now: x {p[0]:+.3f}  y {p[1]:+.3f}  z {p[2]:+.3f}  yaw "
+                                   f"{math.degrees(yaw_of_top_down(T[:3, :3])):+4.0f}°")
+            self.err_label.setText(f"error {err:.0f} mm")
+        names = [d["name"] for d in st["dets"]]
+        if names != self._obj_names:
+            self._obj_names = names
+            cur = self.obj_combo.currentText()
+            self.obj_combo.clear()
+            self.obj_combo.addItems(names)
+            if cur in names:
+                self.obj_combo.setCurrentText(cur)
+        lvl, txt = self.c.status
+        if self.busy:
+            lvl, txt = "info", "planned motion running…"
+        self.status_label.setText(f'<span style="color:{self.LEVEL[lvl]}">{txt}</span>')
+        if self.live_box.isChecked() and not self.c.live:          # controller switched itself off (safety)
+            self.live_box.blockSignals(True)
+            self.live_box.setChecked(False)
+            self.live_box.blockSignals(False)
+            self._log(self.c.status[1])
+        q = st["q"].get(GRIPPER_JOINT)
+        self.grip.label.setToolTip("" if q is None else f"current {q:.3f} rad")
+
+    def closeEvent(self, ev):
+        self._timer.stop()
+        try:
+            self.b.shutdown()
+        finally:
+            super().closeEvent(ev)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ws", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"),
+                    help="allowed region of the tip, metres, robot frame")
+    ap.add_argument("--speed", type=float, default=0.3, help="initial speed scaling of planned moves")
+    args, qt_args = ap.parse_known_args(sys.argv[1:] if sys.argv[1:2] != ["--ros-args"] else [])
+    if not HAVE_ROS:
+        sys.exit("ROS 2 Python modules not found - source /opt/ros/jazzy/setup.bash and your workspace first")
+    app = QtWidgets.QApplication([sys.argv[0]] + qt_args)
+    backend = RosBackend(speed=args.speed)
+    lo, hi = (args.ws[:3], args.ws[3:]) if args.ws else (WS_LO, WS_HI)
+    ctrl = JogController(backend, lo, hi)
+    backend.controller = ctrl
+    win = MainWindow(ctrl, backend)
+    win.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
