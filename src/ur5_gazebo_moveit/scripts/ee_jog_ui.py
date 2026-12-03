@@ -10,6 +10,9 @@ Look at the robot in RViz / Gazebo; use this window to move the gripper tip.
                      Every 50 ms the tip setpoint is advanced toward the target (speed-limited),
                      MoveIt's /compute_ik gives the joints (seeded with the last command, collision-aware),
                      and a short trajectory is streamed to the arm controller. No re-planning.
+* JOINT mode (second tab): the same live follow / planned moves, but one slider per joint (limits from the URDF).
+  Every streamed step is collision-checked with MoveIt (/check_state_validity: table, camera stand, self-collision),
+  so you can reach any pose of the arm's reachable space, with any gripper orientation.
 * "Live follow" OFF: sliders only set the target; "Go (planned)" runs a normal MoveIt plan + execute.
 * Live follow needs the gripper to already point down (use "Ready pose" or "Go (planned)" once).
 * The target is limited to the workspace box (WS_LO / WS_HI below, or --ws x0 y0 z0 x1 y1 z1).
@@ -29,11 +32,12 @@ try:                                                   # the window logic can be
     import rclpy
     from builtin_interfaces.msg import Duration as DurationMsg
     from moveit_msgs.msg import RobotState
-    from moveit_msgs.srv import GetPositionFK, GetPositionIK
+    from moveit_msgs.srv import GetPositionFK, GetPositionIK, GetStateValidity
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.parameter import Parameter
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+    from std_msgs.msg import String
     from rclpy.time import Time
     from sensor_msgs.msg import JointState
     from tf2_ros import Buffer, TransformListener
@@ -54,6 +58,8 @@ YAW_MAX = 1.5                     # yaw speed at 100 % [rad/s]
 MAX_JOINT_JUMP = 0.35             # [rad] per 50 ms cycle; a bigger IK jump stops live mode (safety)
 TICK = 0.05                       # control period [s]
 GRIPPER_MAX = 0.804
+JOINT_VMAX = 1.2                  # joint speed at 100 % [rad/s] (joint mode)
+JOINT_SHORT = ["pan", "lift", "elbow", "wrist 1", "wrist 2", "wrist 3"]
 # ----------------------------------------------------------------------------------------------------------
 ARM_JOINTS = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
               "wrist_1_joint", "wrist_2_joint", "wrist_3_joint"]
@@ -117,6 +123,8 @@ class JogController:
     backend interface:  state() -> dict(q, tcp, age, move_group, dets)
                         request_ik(xyz, yaw, seed_q, callback)   callback(solution dict | None)
                         publish_arm(q6, seconds)   publish_gripper(angle, seconds)   hold()
+                        check_state(q_dict, callback)    callback(True | False | None)   (collision check)
+                        joint_limits() -> {joint: (lo, hi)}
     """
 
     def __init__(self, backend, ws_lo=WS_LO, ws_hi=WS_HI):
@@ -134,6 +142,20 @@ class JogController:
         self.status = ("info", "ready")
         self.fails = 0
         self.at_target = True
+        self.mode = "cartesian"          # or "joint"
+        self.joint_limits = {n: (-math.pi, math.pi) for n in ARM_JOINTS}
+        self.target_q = {n: 0.0 for n in ARM_JOINTS}
+        self.cmd_q = None
+
+    # ------------------------------------------------------------ joint targets
+    def set_target_q(self, name, value):
+        lo, hi = self.joint_limits[name]
+        with self.lock:
+            self.target_q[name] = min(hi, max(lo, float(value)))
+
+    def get_target_q(self):
+        with self.lock:
+            return dict(self.target_q)
 
     # ------------------------------------------------------------ target
     def clamp(self, xyz):
@@ -151,25 +173,40 @@ class JogController:
             return self.target.copy(), self.target_yaw
 
     def sync(self):
-        """target := where the tip is now.  Returns False if the pose is unknown."""
+        """targets := where the robot is now (joints and tip).  Returns False if nothing is known."""
         st = self.b.state()
-        if st["tcp"] is None:
-            self.status = ("err", "tip pose unknown (no TF / joint_states yet)")
-            return False
-        T = st["tcp"]
-        self.set_target(T[:3, 3], yaw_of_top_down(T[:3, :3]))
-        return True
+        ok = False
+        if all(n in st["q"] for n in ARM_JOINTS):
+            with self.lock:
+                self.target_q = {n: float(st["q"][n]) for n in ARM_JOINTS}
+            ok = True
+        if st["tcp"] is not None:
+            T = st["tcp"]
+            self.set_target(T[:3, 3], yaw_of_top_down(T[:3, :3]))
+            ok = True
+        if not ok:
+            self.status = ("err", "robot state unknown (no joint_states / TF yet)")
+        return ok
 
     # ------------------------------------------------------------ live mode
-    def set_live(self, on):
+    def set_live(self, on, mode="cartesian"):
         if not on:
             self.live = False
             self.inflight = False
             self.status = ("info", "live follow off")
             return True, ""
+        self.mode = mode
         st = self.b.state()
         if st["age"] is None or st["age"] > 0.5:
             return False, "no fresh /joint_states"
+        if mode == "joint":
+            if not all(n in st["q"] for n in ARM_JOINTS):
+                return False, "arm joint states incomplete"
+            self.sync()
+            self.cmd_q = {n: float(st["q"][n]) for n in ARM_JOINTS}
+            self.inflight, self.fails, self.live, self.at_target = False, 0, True, True
+            self.status = ("ok", "live follow ON (joint mode)")
+            return True, ""
         if st["tcp"] is None:
             return False, ("tip pose unknown - TF said: " + (st.get("tf_err") or "nothing yet")
                            + "  | /compute_fk gave no pose either")
@@ -202,6 +239,8 @@ class JogController:
         if st["age"] is None or st["age"] > 0.5:
             self.status = ("err", "joint_states stale - live follow paused")
             return
+        if self.mode == "joint":
+            return self._tick_joint(dt, st)
         target, tyaw = self.get_target()
         d = target - self.cmd
         dist = float(np.linalg.norm(d))
@@ -220,6 +259,38 @@ class JogController:
         seed = dict(st["q"])
         seed.update(self.q_cmd)
         self.b.request_ik(new, nyaw, seed, lambda sol, n=new, y=nyaw: self._on_ik(sol, n, y))
+
+    def _tick_joint(self, dt, st):
+        tq = self.get_target_q()
+        delta = {n: tq[n] - self.cmd_q[n] for n in ARM_JOINTS}
+        m = max(abs(v) for v in delta.values())
+        if m < 1e-4:
+            if not self.at_target:
+                self.at_target = True
+                self.status = ("ok", "at target")
+            return
+        self.at_target = False
+        k = min(1.0, JOINT_VMAX * self.speed * dt / m)          # all joints arrive together
+        new = {n: self.cmd_q[n] + delta[n] * k for n in ARM_JOINTS}
+        full = dict(st["q"])
+        full.update(new)
+        self.inflight = True
+        self.b.check_state(full, lambda ok, n=new: self._on_valid(ok, n))
+
+    def _on_valid(self, ok, new):
+        self.inflight = False
+        if not self.live or self.mode != "joint":
+            return
+        if ok is None:
+            self.status = ("err", "collision check unavailable (is move_group running?) - not moving")
+            return
+        if not ok:
+            self.status = ("warn", "blocked: that configuration would collide (table / camera stand / self) - move the target back")
+            return
+        dq = max(abs(new[n] - self.cmd_q[n]) for n in ARM_JOINTS)
+        self.b.publish_arm([new[n] for n in ARM_JOINTS], max(0.1, dq / 1.5))
+        self.cmd_q = new
+        self.status = ("ok", "following (joint mode)")
 
     def _on_ik(self, sol, new, nyaw):
         self.inflight = False
@@ -256,6 +327,10 @@ if HAVE_ROS:
             self.grip_pub = self.create_publisher(JointTrajectory, GRIPPER_TOPIC, 10)
             self.ik = self.create_client(GetPositionIK, "/compute_ik")
             self.fk = self.create_client(GetPositionFK, "/compute_fk")
+            self.valid = self.create_client(GetStateValidity, "/check_state_validity")
+            self.limits = {}
+            latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(String, "/robot_description", self._on_urdf, latched)
             self.fk_T, self.fk_time, self._fk_busy, self.tf_err = None, 0.0, False, ""
             self.create_timer(0.1, self._poll_fk)
 
@@ -286,6 +361,19 @@ if HAVE_ROS:
                 T[:3, 3] = (p.position.x, p.position.y, p.position.z)
                 self.fk_T, self.fk_time = T, time.time()
             self.fk.call_async(req).add_done_callback(done)
+
+        def _on_urdf(self, msg):
+            """Joint limits straight from the URDF the simulation uses."""
+            import xml.etree.ElementTree as ET
+            try:
+                lim = {}
+                for j in ET.fromstring(msg.data).findall("joint"):
+                    l = j.find("limit")
+                    if j.get("name") in ARM_JOINTS and l is not None and l.get("lower") is not None:
+                        lim[j.get("name")] = (float(l.get("lower")), float(l.get("upper")))
+                self.limits = lim
+            except Exception as e:                           # noqa: BLE001
+                self.get_logger().warn(f"could not parse joint limits from /robot_description: {e}")
 
         def _on_js(self, msg):
             with self.lock:
@@ -342,7 +430,27 @@ if HAVE_ROS:
                 n.get_logger().warn(f"tip pose unavailable: TF {BASE_FRAME} -> {TIP_LINK} failed ({n.tf_err}); "
                                     f"/compute_fk ready={n.fk.service_is_ready()}", throttle_duration_sec=3.0)
             return dict(q=q, tcp=T, tip_src=src, tf_err=n.tf_err, age=age, dets=dets, move_group=self.cmd._move.server_is_ready(),
-                        ik_ready=n.ik.service_is_ready(), busy=self.busy)
+                        ik_ready=n.ik.service_is_ready(), valid_ready=n.valid.service_is_ready(), busy=self.busy)
+
+        def joint_limits(self):
+            return dict(self.node.limits)
+
+        def check_state(self, q_full, cb):
+            """MoveIt collision/limit check of a full joint configuration. cb(True | False | None=unavailable)."""
+            n = self.node
+            if not n.valid.service_is_ready():
+                cb(None)
+                return
+            req = GetStateValidity.Request()
+            req.group_name = ARM_GROUP
+            js = JointState()
+            js.name, js.position = list(q_full.keys()), [float(v) for v in q_full.values()]
+            req.robot_state = RobotState(joint_state=js)
+
+            def done(f):
+                res = f.result()
+                cb(None if res is None else bool(res.valid))
+            n.valid.call_async(req).add_done_callback(done)
 
         def request_ik(self, xyz, yaw, seed_q, cb):
             n = self.node
@@ -413,6 +521,12 @@ if HAVE_ROS:
                 self.cmd.speed = speed
                 return self.cmd.move_to_pose(float(xyz[0]), float(xyz[1]), float(xyz[2]), 0.0, math.pi / 2, yaw, linear=linear)
             return self._run(f"planned move to ({xyz[0]:.3f}, {xyz[1]:.3f}, {xyz[2]:.3f})", go)
+
+        def plan_joints(self, q, speed):
+            def go():
+                self.cmd.speed = speed
+                return self.cmd.move_to_joints(q)
+            return self._run("planned joint move", go)
 
         def go_home(self):
             return self._run("home", self.cmd.go_home)
@@ -503,9 +617,13 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.leds)
         lay.addWidget(self.now_label)
 
-        # ---- target
-        g = QtWidgets.QGroupBox("End-effector target  (robot base frame, z = 0 on the table)")
-        grid = QtWidgets.QGridLayout(g)
+        # ---- target (two tabs: Cartesian tip / joints)
+        g = QtWidgets.QGroupBox("Target")
+        gl_ = QtWidgets.QVBoxLayout(g)
+        self.tabs = QtWidgets.QTabWidget()
+        gl_.addWidget(self.tabs)
+        cart = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(cart)
         t, yaw = ctrl.get_target()
         self.step_combo = QtWidgets.QComboBox()
         self.step_combo.addItems(["1 mm", "5 mm", "1 cm", "5 cm"])
@@ -522,6 +640,36 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(self.step_combo, 4, 2)
         self.err_label = QtWidgets.QLabel("")
         grid.addWidget(self.err_label, 4, 4)
+        self.tabs.addTab(cart, "Cartesian (tip, gripper down)")
+
+        jt = QtWidgets.QWidget()
+        jg = QtWidgets.QGridLayout(jt)
+        self.jstep_combo = QtWidgets.QComboBox()
+        self.jstep_combo.addItems(["1 °", "5 °", "10 °", "30 °"])
+        self.jstep_combo.setCurrentIndex(1)
+        jstep = lambda: (1.0, 5.0, 10.0, 30.0)[self.jstep_combo.currentIndex()]
+        tq = ctrl.get_target_q()
+        self.joint_rows, self.joint_now = [], []
+        for i, (n, short) in enumerate(zip(ARM_JOINTS, JOINT_SHORT)):
+            jlo, jhi = ctrl.joint_limits[n]
+            r = AxisRow(short, math.degrees(jlo), math.degrees(jhi), math.degrees(tq[n]), 10, " °", 1, jstep)
+            r.label.setMinimumWidth(56)
+            r.add_to(jg, i)
+            nl = QtWidgets.QLabel("now –")
+            nl.setMinimumWidth(78)
+            nl.setStyleSheet("color:#888; font-family: monospace;")
+            jg.addWidget(nl, i, 5)
+            r.changed.connect(lambda v, n=n: self.c.set_target_q(n, math.radians(v)))
+            self.joint_rows.append(r)
+            self.joint_now.append(nl)
+        jg.addWidget(QtWidgets.QLabel("± step"), 6, 0)
+        jg.addWidget(self.jstep_combo, 6, 2)
+        hint = QtWidgets.QLabel("limits from the URDF · every live step is collision-checked by MoveIt")
+        hint.setStyleSheet("color:#888;")
+        jg.addWidget(hint, 7, 0, 1, 6)
+        self.tabs.addTab(jt, "Joints (any pose)")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self._limits_applied = False
         lay.addWidget(g)
 
         # ---- live / go
@@ -620,6 +768,18 @@ class MainWindow(QtWidgets.QMainWindow):
         for r, v in zip(self.rows, t):
             r.set_value(float(v))
         self.yaw_row.set_value(math.degrees(yaw))
+        tq = self.c.get_target_q()
+        for r, n in zip(self.joint_rows, ARM_JOINTS):
+            r.set_value(math.degrees(tq[n]))
+
+    def _mode(self):
+        return "joint" if self.tabs.currentIndex() == 1 else "cartesian"
+
+    def _tab_changed(self, _):
+        self.live_box.setChecked(False)                 # switching mode always stops live follow
+        if self.c.sync():
+            self._show_target()
+        self._log(f"mode: {'joints' if self._mode() == 'joint' else 'cartesian'}  (target synced to the robot)")
 
     # ------------------------------------------------------------------ actions
     def _axis(self, i, v):
@@ -629,7 +789,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _speed(self, v):
         self.c.speed = v / 100.0
-        self.speed_label.setText(f"{v} %  ({V_MAX * v / 100.0 * 100:.0f} cm/s)")
+        self.speed_label.setText(f"{v} %  ({V_MAX * v:.0f} cm/s · {math.degrees(JOINT_VMAX) * v / 100.0:.0f} °/s)")
 
     def _sync_silent(self):
         if self.c.sync():
@@ -643,7 +803,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log(self.c.status[1])
 
     def _live_toggled(self, on):
-        ok, msg = self.c.set_live(on)
+        ok, msg = self.c.set_live(on, self._mode())
         if on and not ok:
             self.live_box.blockSignals(True)
             self.live_box.setChecked(False)
@@ -652,7 +812,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.c.status = ("err", msg)
         elif on:
             self._show_target()
-            self._log("live follow ON (target synced to the robot)")
+            self._log(f"live follow ON ({self._mode()} mode, target synced to the robot)")
         else:
             self._log("live follow OFF")
 
@@ -671,15 +831,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log("busy: wait for the current motion or press STOP")
 
     def _go(self):
-        t, yaw = self.c.get_target()
         self.live_box.setChecked(False)
-        self._planned(self.b.plan_move(t, yaw, self.speed.value() / 100.0))
+        if self._mode() == "joint":
+            self._planned(self.b.plan_joints(self.c.get_target_q(), self.speed.value() / 100.0))
+        else:
+            t, yaw = self.c.get_target()
+            self._planned(self.b.plan_move(t, yaw, self.speed.value() / 100.0))
 
     def _ready(self):
         x, y, z, yaw = READY
         self.c.set_target(xyz=(x, y, z), yaw=yaw)
         self._show_target()
-        self._go()
+        self.live_box.setChecked(False)
+        self._planned(self.b.plan_move(self.c.get_target()[0], yaw, self.speed.value() / 100.0))
 
     @QtCore.pyqtSlot(bool, str)
     def _planned_done(self, ok, text):
@@ -724,7 +888,7 @@ class MainWindow(QtWidgets.QMainWindow):
         def led(txt, ok):
             return f'<span style="color:{"#43a047" if ok else "#e53935"}">●</span> {txt}  '
         self.leds.setText(led("joint_states", st["age"] is not None and st["age"] < 1.0) + led("move_group", st["move_group"])
-                          + led("IK", st["ik_ready"]) + led(f'tip pose ({st.get("tip_src", "TF")})', st["tcp"] is not None)
+                          + led("IK", st["ik_ready"]) + led("collision check", st.get("valid_ready", True)) + led(f'tip pose ({st.get("tip_src", "TF")})', st["tcp"] is not None)
                           + led(f'objects ({len(st["dets"])})', bool(st["dets"])))
         T = st["tcp"]
         if T is not None:
@@ -734,6 +898,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.now_label.setText(f"tip now: x {p[0]:+.3f}  y {p[1]:+.3f}  z {p[2]:+.3f}  yaw "
                                    f"{math.degrees(yaw_of_top_down(T[:3, :3])):+4.0f}°")
             self.err_label.setText(f"error {err:.0f} mm")
+        for nl, n in zip(self.joint_now, ARM_JOINTS):
+            if n in st["q"]:
+                nl.setText(f"now {math.degrees(st['q'][n]):+6.1f}°")
+        if not self._limits_applied:                        # URDF limits arrive on /robot_description
+            lim = self.b.joint_limits()
+            if lim:
+                self.c.joint_limits.update(lim)
+                for r, n in zip(self.joint_rows, ARM_JOINTS):
+                    if n in lim:
+                        r.set_range(math.degrees(lim[n][0]), math.degrees(lim[n][1]))
+                self._limits_applied = True
         names = [d["name"] for d in st["dets"]]
         if names != self._obj_names:
             self._obj_names = names

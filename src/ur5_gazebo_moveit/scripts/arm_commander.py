@@ -31,7 +31,7 @@ from builtin_interfaces.msg import Duration
 from control_msgs.action import FollowJointTrajectory
 from geometry_msgs.msg import Pose
 from moveit_msgs.action import ExecuteTrajectory, MoveGroup
-from moveit_msgs.msg import (BoundingVolume, Constraints, MoveItErrorCodes,
+from moveit_msgs.msg import (BoundingVolume, Constraints, JointConstraint, MoveItErrorCodes,
                              OrientationConstraint, PositionConstraint, RobotState)
 from moveit_msgs.srv import GetCartesianPath
 from shape_msgs.msg import SolidPrimitive
@@ -143,6 +143,29 @@ class ArmCommander(Node):
         ok = res.result.error_code.val == MoveItErrorCodes.SUCCESS
         if not ok:
             self.get_logger().error(f"planning/execution failed (MoveIt error {res.result.error_code.val})")
+        return ok
+
+    def move_to_joints(self, q):
+        """Plan + execute to a joint configuration {joint_name: rad} (all 6 arm joints)."""
+        goal = MoveGroup.Goal()
+        r = goal.request
+        r.group_name = ARM_GROUP
+        r.num_planning_attempts = 10
+        r.allowed_planning_time = 5.0
+        r.max_velocity_scaling_factor = self.speed
+        r.max_acceleration_scaling_factor = self.speed
+        c = Constraints()
+        for n in ARM_JOINTS:
+            c.joint_constraints.append(JointConstraint(joint_name=n, position=float(q[n]),
+                                                       tolerance_above=0.001, tolerance_below=0.001, weight=1.0))
+        r.goal_constraints = [c]
+        goal.planning_options.plan_only = False
+        res = self._send(self._move, goal, "move_group")
+        if res is None:
+            return False
+        ok = res.result.error_code.val == MoveItErrorCodes.SUCCESS
+        if not ok:
+            self.get_logger().error(f"joint-space planning/execution failed (MoveIt error {res.result.error_code.val})")
         return ok
 
     def _linear(self, pose):
