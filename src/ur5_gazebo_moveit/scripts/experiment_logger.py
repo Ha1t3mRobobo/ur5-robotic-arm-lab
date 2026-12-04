@@ -8,10 +8,17 @@ Usage (see pick_place_demo.py):
     rec.save("~/robotic_arm/experiments/pickandplace_demo")   # makes run_<date>/ with everything
     rec.shutdown()
 
+Optional (used by ee_jog_ui.py):
+    ExperimentRecorder(tcp_provider=f, command_provider=g)
+      f() -> 4x4 tip pose or None      (used instead of TF when it returns something)
+      g() -> dict(live, mode, target_xyz, setpoint_xyz, cmd_q) or None   -> "live follow" tracking plots
+    rec.save(base_dir, label="name")  -> run_<date>_name/
+
 Output of save():  run_YYYY-MM-DD_HH-MM-SS/
     01_joint_positions.png   02_joint_velocities.png   03_joint_accelerations.png
     04_joint_torques.png     05_tcp_trajectory.png     06_gripper.png
-    joint_states.csv  tcp_pose.csv  summary.txt
+    07_tracking_tcp.png      08_tracking_joints.png    (only when live follow was used)
+    joint_states.csv  tcp_pose.csv  commands.csv  summary.txt
 Velocity comes from the controller state, acceleration is the numerical derivative of velocity
 (smoothed), torque is the `effort` of each joint (needs the effort state interface, already
 added to the ros2_control xacro of this package).
@@ -45,13 +52,15 @@ def _smooth(y, win=9):
 
 
 class ExperimentRecorder(Node):
-    def __init__(self):
+    def __init__(self, tcp_provider=None, command_provider=None):
         super().__init__("experiment_recorder",
                          parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)])
         self._lock = threading.Lock()
         self.js = []      # (t, {joint: (pos, vel, eff)})
         self.tcp = []     # (t, x, y, z)
         self.marks = []   # (t, label)
+        self.cmd = []     # (t, mode, target xyz, setpoint xyz, commanded joints)  while live follow is on
+        self._tcp_provider, self._cmd_provider = tcp_provider, command_provider
         self._t0 = None
         self.create_subscription(JointState, "/joint_states", self._on_js, 50)
         self._tf_buf = Buffer()
@@ -82,13 +91,39 @@ class ExperimentRecorder(Node):
             self.js.append((t, row))
 
     def _on_tcp(self):
-        try:
-            tf = self._tf_buf.lookup_transform(BASE_FRAME, TCP_FRAME, rclpy.time.Time())
-        except Exception:
-            return
-        tr = tf.transform.translation
+        xyz = None
+        if self._tcp_provider is not None:
+            try:
+                T = self._tcp_provider()
+                if T is not None:
+                    xyz = (float(T[0, 3]), float(T[1, 3]), float(T[2, 3]))
+            except Exception:                                   # noqa: BLE001
+                xyz = None
+        if xyz is None:
+            try:
+                tf = self._tf_buf.lookup_transform(BASE_FRAME, TCP_FRAME, rclpy.time.Time())
+                tr = tf.transform.translation
+                xyz = (tr.x, tr.y, tr.z)
+            except Exception:                                   # noqa: BLE001
+                xyz = None
+        now = self._now()
+        row = None
+        if self._cmd_provider is not None:
+            try:
+                d = self._cmd_provider()
+                if d and d.get("live"):
+                    nan3, nan6 = [np.nan] * 3, [np.nan] * 6
+                    row = [now, 0.0 if d.get("mode") == "cartesian" else 1.0]
+                    row += list(d.get("target_xyz") if d.get("target_xyz") is not None else nan3)
+                    row += list(d.get("setpoint_xyz") if d.get("setpoint_xyz") is not None else nan3)
+                    row += list(d.get("cmd_q") if d.get("cmd_q") is not None else nan6)
+            except Exception:                                   # noqa: BLE001
+                row = None
         with self._lock:
-            self.tcp.append((self._now(), tr.x, tr.y, tr.z))
+            if xyz is not None:
+                self.tcp.append((now, *xyz))
+            if row is not None:
+                self.cmd.append(tuple(row))
 
     def mark(self, label):
         with self._lock:
@@ -109,14 +144,22 @@ class ExperimentRecorder(Node):
         tcp_a = np.array(tcp) if tcp else np.zeros((0, 4))
         return t - t0, names, data, tcp_a, [(m[0] - t0, m[1]) for m in marks]
 
+    def _cmd_array(self):
+        with self._lock:
+            rows, t0 = list(self.cmd), self._t0
+        a = np.array(rows, float) if rows else np.zeros((0, 14))
+        if len(a) and t0 is not None:
+            a[:, 0] -= t0
+        return a
+
     # ------------------------------------------------------------ output
-    def save(self, base_dir):
+    def save(self, base_dir, label=""):
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
         t, names, data, tcp, marks = self._arrays()
-        stamp = datetime.datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S")
+        stamp = datetime.datetime.now().strftime("run_%Y-%m-%d_%H-%M-%S") + (f"_{label}" if label else "")
         out = os.path.join(os.path.expanduser(base_dir), stamp)
         os.makedirs(out, exist_ok=True)
         arm = [n for n in names if n in ARM_JOINTS]
@@ -205,7 +248,62 @@ class ExperimentRecorder(Node):
             fig.savefig(os.path.join(out, "05_tcp_trajectory.png"), dpi=130)
             plt.close(fig)
 
+        # live-follow tracking (only when the GUI streamed commands)
+        cmd = self._cmd_array()
+        track_lines = []
+        if len(cmd) > 5:
+            tc, mode = cmd[:, 0], cmd[:, 1]
+            cq = cmd[:, 8:14]
+            okq = ~np.isnan(cq).any(axis=1)
+            if okq.sum() > 5 and len(arm) == 6:
+                fig, axs = plt.subplots(2, 1, figsize=(12, 8), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+                errs = []
+                for k, n in enumerate(ARM_JOINTS):
+                    act = np.interp(tc[okq], t, pos[n])
+                    tg, cg, ag, eg = _gapped(tc[okq], cq[okq, k], act, np.degrees(cq[okq, k] - act))
+                    axs[0].plot(tg, cg, color=f"C{k}", lw=1.2, label=short[n])
+                    axs[0].plot(tg, ag, color=f"C{k}", lw=1.0, ls="--")
+                    axs[1].plot(tg, eg, color=f"C{k}", lw=1.0)
+                    errs.append(np.abs(cq[okq, k] - act))
+                axs[0].legend(ncol=6, fontsize=8, loc="upper center")
+                decorate(axs[0], "joint angle [rad]   (solid = command, dashed = actual)", "Live follow: joint command vs actual")
+                decorate(axs[1], "command - actual [deg]")
+                fig.tight_layout()
+                fig.savefig(os.path.join(out, "08_tracking_joints.png"), dpi=130)
+                plt.close(fig)
+                e = np.degrees(np.array(errs))
+                track_lines.append(f"live joints: max |command - actual| {e.max():.2f} deg, rms {np.sqrt(np.mean(e ** 2)):.2f} deg")
+            m = (mode == 0) & ~np.isnan(cmd[:, 2:8]).any(axis=1)
+            if m.sum() > 5 and len(tcp) > 5:
+                tt_ = tcp[:, 0] - (self._t0 if self._t0 else tcp[0, 0])
+                act = np.stack([np.interp(tc[m], tt_, tcp[:, 1 + i]) for i in range(3)], axis=1)
+                tgt, sp = cmd[m, 2:5], cmd[m, 5:8]
+                fig, axs = plt.subplots(2, 1, figsize=(12, 8), sharex=True, gridspec_kw={"height_ratios": [3, 2]})
+                e_sp, e_tg = np.linalg.norm(act - sp, axis=1) * 1000, np.linalg.norm(act - tgt, axis=1) * 1000
+                tg, tgg, spg, actg, esg, etg = _gapped(tc[m], tgt, sp, act, e_sp, e_tg)
+                for i, lab in enumerate("xyz"):
+                    axs[0].plot(tg, tgg[:, i], color=f"C{i}", lw=0.8, ls=":", label=f"{lab} target")
+                    axs[0].plot(tg, spg[:, i], color=f"C{i}", lw=1.2, label=f"{lab} setpoint")
+                    axs[0].plot(tg, actg[:, i], color=f"C{i}", lw=1.0, ls="--", label=f"{lab} actual")
+                axs[0].legend(ncol=3, fontsize=7, loc="upper center")
+                decorate(axs[0], "tip position [m]", "Live follow (Cartesian): target / setpoint / actual")
+                axs[1].plot(tg, esg, color="tab:red", label="|actual - setpoint|  (following error)")
+                axs[1].plot(tg, etg, color="tab:blue", label="|actual - target|  (distance to goal)")
+                axs[1].legend(fontsize=8)
+                decorate(axs[1], "[mm]")
+                fig.tight_layout()
+                fig.savefig(os.path.join(out, "07_tracking_tcp.png"), dpi=130)
+                plt.close(fig)
+                track_lines.append(f"live tip: max following error {e_sp.max():.1f} mm, rms {np.sqrt(np.mean(e_sp ** 2)):.1f} mm")
+
         # CSV
+        if len(cmd):
+            with open(os.path.join(out, "commands.csv"), "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["t", "mode(0=cart,1=joint)", "target_x", "target_y", "target_z", "setpoint_x", "setpoint_y",
+                            "setpoint_z"] + [f"cmd_{short[n]}" for n in ARM_JOINTS])
+                for r in cmd:
+                    w.writerow([f"{r[0]:.4f}"] + [f"{v:.5f}" for v in r[1:]])
         with open(os.path.join(out, "joint_states.csv"), "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["t"] + [f"{short[n]}_{k}" for n in names for k in ("pos", "vel", "eff", "acc")])
@@ -234,6 +332,7 @@ class ExperimentRecorder(Node):
         if speed is not None:
             lines.append(f"TCP: max speed {speed.max():.3f} m/s, path length "
                          f"{np.sum(np.linalg.norm(np.diff(tcp[:, 1:4], axis=0), axis=1)):.3f} m")
+        lines += track_lines
         if not has_effort:
             lines.append("NOTE: no torque data (effort was empty/zero) -> 04_joint_torques.png not created.")
         if marks:
@@ -248,6 +347,12 @@ class ExperimentRecorder(Node):
     def shutdown(self):
         self._exec.shutdown()
         self.destroy_node()
+
+
+def _gapped(tv, *arrs, gap=0.3):
+    """Insert NaN where the samples have a time gap, so plots do not join separate live-follow periods."""
+    idx = np.flatnonzero(np.diff(tv) > gap) + 1
+    return [np.insert(np.asarray(a, float), idx, np.nan, axis=0) for a in (tv,) + arrs]
 
 
 def _smooth_cols(a, win=5):

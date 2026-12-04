@@ -17,6 +17,9 @@ Look at the robot in RViz / Gazebo; use this window to move the gripper tip.
 * Live follow needs the gripper to already point down (use "Ready pose" or "Go (planned)" once).
 * The target is limited to the workspace box (WS_LO / WS_HI below, or --ws x0 y0 z0 x1 y1 z1).
 * STOP (Esc) freezes the arm immediately.
+* RECORD: saves plots (positions, velocities, accelerations, torques, tip trajectory, gripper, and - for live follow -
+  command vs actual tracking) + CSV + summary into  ~/robotic_arm/experiments/pickandplace_demo/run_<date>[_name]/
+  (see experiment_logger.py). Button events (live on/off, planned moves, gripper, STOP ...) are marked on the plots.
 """
 import argparse
 import math
@@ -48,6 +51,11 @@ except ImportError:                                    # pragma: no cover
     HAVE_ROS = False
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    from experiment_logger import ExperimentRecorder        # needs rclpy + numpy (+ matplotlib at save time)
+    HAVE_LOGGER = True
+except ImportError:                                         # pragma: no cover
+    HAVE_LOGGER = False
 
 # ---- things you may want to change ---------------------------------------------------------------------
 WS_LO = (0.20, -0.40, 0.02)       # allowed region of the tip (robot frame, metres): x, y, z minimum
@@ -58,6 +66,7 @@ YAW_MAX = 1.5                     # yaw speed at 100 % [rad/s]
 MAX_JOINT_JUMP = 0.35             # [rad] per 50 ms cycle; a bigger IK jump stops live mode (safety)
 TICK = 0.05                       # control period [s]
 GRIPPER_MAX = 0.804
+EXPERIMENTS_DIR = "~/robotic_arm/experiments/pickandplace_demo"   # where RECORD saves its run folders
 JOINT_VMAX = 1.2                  # joint speed at 100 % [rad/s] (joint mode)
 JOINT_SHORT = ["pan", "lift", "elbow", "wrist 1", "wrist 2", "wrist 3"]
 # ----------------------------------------------------------------------------------------------------------
@@ -596,16 +605,23 @@ class AxisRow(QtCore.QObject):
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    saved = QtCore.pyqtSignal(str, str)                  # (run folder, summary text) - emitted when a recording is saved
     LEVEL = {"ok": "#43a047", "info": "#9e9e9e", "warn": "#fb8c00", "err": "#e53935"}
 
-    def __init__(self, ctrl, backend):
+    def __init__(self, ctrl, backend, exp_dir=EXPERIMENTS_DIR):
         super().__init__()
         self.c, self.b = ctrl, backend
+        self.exp_dir = exp_dir
+        self.rec, self.rec_t0, self.last_run = None, 0.0, None
         self.setWindowTitle("End-effector jog")
         self.busy = False
         lo, hi = ctrl.ws_lo, ctrl.ws_hi
         root = QtWidgets.QWidget()
-        self.setCentralWidget(root)
+        scroll = QtWidgets.QScrollArea()                # the panel is tall: scroll on small screens
+        scroll.setWidget(root)
+        scroll.setWidgetResizable(True)
+        self.setCentralWidget(scroll)
+        self.resize(500, 900)
         lay = QtWidgets.QVBoxLayout(root)
 
         # ---- status
@@ -685,7 +701,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_sync.clicked.connect(self._sync)
         self.b_go.clicked.connect(self._go)
         self.b_ready.clicked.connect(self._ready)
-        self.b_home.clicked.connect(lambda: self._planned(self.b.go_home()))
+        self.b_home.clicked.connect(self._home)
         self.b_stop.clicked.connect(self._stop)
         row = QtWidgets.QGridLayout()
         row.addWidget(self.live_box, 0, 0, 1, 3)
@@ -745,10 +761,35 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(og)
         self._obj_names = None
 
+        # ---- recording
+        rg = QtWidgets.QGroupBox("Recording  (plots + CSV of the run)")
+        rl = QtWidgets.QGridLayout(rg)
+        self.rec_btn = QtWidgets.QPushButton("●  Record")
+        self.rec_btn.setStyleSheet("font-weight:bold; padding:6px;")
+        self.rec_btn.clicked.connect(self._rec_toggle)
+        self.rec_name = QtWidgets.QLineEdit()
+        self.rec_name.setPlaceholderText("run name (optional)")
+        self.rec_info = QtWidgets.QLabel("not recording")
+        self.mark_edit = QtWidgets.QLineEdit()
+        self.mark_edit.setPlaceholderText("marker text")
+        b_mark = QtWidgets.QPushButton("Mark")
+        b_mark.clicked.connect(lambda: self._mark(self.mark_edit.text().strip() or "mark", log=True))
+        self.mark_edit.returnPressed.connect(b_mark.click)
+        self.b_open_run = QtWidgets.QPushButton("Open folder")
+        self.b_open_run.clicked.connect(self._open_folder)
+        rl.addWidget(self.rec_btn, 0, 0)
+        rl.addWidget(self.rec_name, 0, 1, 1, 2)
+        rl.addWidget(self.rec_info, 1, 0, 1, 3)
+        rl.addWidget(self.mark_edit, 2, 0, 1, 2)
+        rl.addWidget(b_mark, 2, 2)
+        rl.addWidget(self.b_open_run, 3, 0, 1, 3)
+        lay.addWidget(rg)
+        self.saved.connect(self._save_done)
+
         self.log = QtWidgets.QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(200)
-        self.log.setFixedHeight(90)
+        self.log.setFixedHeight(120)
         lay.addWidget(self.log)
 
         QtWidgets.QShortcut(QtGui.QKeySequence("Esc"), self, activated=self._stop)
@@ -813,8 +854,10 @@ class MainWindow(QtWidgets.QMainWindow):
         elif on:
             self._show_target()
             self._log(f"live follow ON ({self._mode()} mode, target synced to the robot)")
+            self._mark(f"live ON ({self._mode()})")
         else:
             self._log("live follow OFF")
+            self._mark("live OFF")
 
     def _stop(self):
         self.c.stop()
@@ -822,6 +865,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.live_box.setChecked(False)
         self.live_box.blockSignals(False)
         self._log("STOP")
+        self._mark("STOP")
+
+    def _home(self):
+        self._mark("home")
+        self._planned(self.b.go_home())
 
     def _planned(self, started):
         if started:
@@ -832,6 +880,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _go(self):
         self.live_box.setChecked(False)
+        self._mark(f"planned move ({self._mode()})")
         if self._mode() == "joint":
             self._planned(self.b.plan_joints(self.c.get_target_q(), self.speed.value() / 100.0))
         else:
@@ -843,11 +892,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.c.set_target(xyz=(x, y, z), yaw=yaw)
         self._show_target()
         self.live_box.setChecked(False)
+        self._mark("ready pose")
         self._planned(self.b.plan_move(self.c.get_target()[0], yaw, self.speed.value() / 100.0))
 
     @QtCore.pyqtSlot(bool, str)
     def _planned_done(self, ok, text):
         self.busy = False
+        self._mark("planned move done" if ok else "planned move FAILED")
         self.c.status = ("ok", "planned move finished") if ok else ("err", "planned move failed")
         self._log(("done: " if ok else "FAILED: ") + text)
         if self.c.sync():
@@ -859,6 +910,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._grip_timer.start()
 
     def _grip_set(self, v):
+        self._mark(f"gripper -> {v:.2f}")
         self.grip.set_value(v)
         self._grip_changed(v)
 
@@ -876,6 +928,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 c = np.array(d["center"]) + [0, 0, self.obj_lift.value()]
                 self.c.set_target(xyz=c)
                 self._show_target()
+                self._mark(f"target = {name}")
                 self._log(f"target = {name} + {self.obj_lift.value():.2f} m"
                           + ("" if np.allclose(self.c.get_target()[0], c) else "  (clipped to the workspace box)"))
                 return
@@ -917,6 +970,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.obj_combo.addItems(names)
             if cur in names:
                 self.obj_combo.setCurrentText(cur)
+        if self.rec is not None:
+            with self.rec._lock:
+                n_js, n_cmd = len(self.rec.js), len(self.rec.cmd)
+            el = int(time.time() - self.rec_t0)
+            warn = "" if n_js > 0 or el < 2 else "   ⚠ no /joint_states received!"
+            self.rec_info.setText(f"● REC {el // 60:02d}:{el % 60:02d}   {n_js} joint samples, {n_cmd} live commands{warn}")
         lvl, txt = self.c.status
         if self.busy:
             lvl, txt = "info", "planned motion running…"
@@ -929,9 +988,102 @@ class MainWindow(QtWidgets.QMainWindow):
         q = st["q"].get(GRIPPER_JOINT)
         self.grip.label.setToolTip("" if q is None else f"current {q:.3f} rad")
 
+    # ------------------------------------------------------------------ recording
+    def _mark(self, text, log=False):
+        if self.rec is not None:
+            self.rec.mark(text)
+            if log:
+                self._log(f"marker: {text}")
+
+    def _cmd_sample(self):
+        """What the controller is commanding right now (sampled by the recorder at 20 Hz, only while live)."""
+        c = self.c
+        if not c.live:
+            return None
+        if c.mode == "joint":
+            q = c.cmd_q
+            return dict(live=True, mode="joint", cmd_q=None if q is None else [q[n] for n in ARM_JOINTS])
+        q, t = c.q_cmd, c.get_target()[0]
+        return dict(live=True, mode="cartesian", target_xyz=t, setpoint_xyz=c.cmd,
+                    cmd_q=None if q is None else [q[n] for n in ARM_JOINTS])
+
+    def _rec_toggle(self):
+        if self.rec is None:
+            self._rec_start()
+        else:
+            self._rec_stop()
+
+    def _rec_start(self):
+        if not HAVE_LOGGER:
+            self._log("recording unavailable: experiment_logger.py could not be imported")
+            return
+        try:
+            import matplotlib                                       # noqa: F401
+        except ImportError:
+            self._log("recording needs matplotlib:  sudo apt install python3-matplotlib")
+            return
+        self.rec = ExperimentRecorder(tcp_provider=lambda: self.b.state()["tcp"], command_provider=self._cmd_sample)
+        self.rec_t0 = time.time()
+        self.rec.mark("recording start")
+        self.rec_btn.setText("■  Stop && save")
+        self.rec_btn.setStyleSheet("font-weight:bold; padding:6px; background:#c62828; color:white;")
+        self.rec_name.setEnabled(False)
+        self._log("recording started")
+
+    def _rec_stop(self, blocking=False):
+        rec, self.rec = self.rec, None
+        if rec is None:
+            return
+        label = "".join(ch for ch in self.rec_name.text().strip().replace(" ", "_") if ch.isalnum() or ch in "-_")
+        rec.mark("recording stop")
+        self.rec_btn.setEnabled(False)
+        self.rec_btn.setText("saving…")
+        self.rec_btn.setStyleSheet("padding:6px;")
+
+        def work():
+            out, text = "", ""
+            try:
+                out = rec.save(self.exp_dir, label)
+                with open(os.path.join(out, "summary.txt")) as f:
+                    text = f.read()
+            except Exception as e:                                  # noqa: BLE001
+                text = f"could not save the recording: {e}"
+            finally:
+                try:
+                    rec.shutdown()
+                except Exception:                                   # noqa: BLE001
+                    pass
+            self.saved.emit(out, text)
+        if blocking:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _save_done(self, out, text):
+        self.rec_btn.setEnabled(True)
+        self.rec_btn.setText("●  Record")
+        self.rec_btn.setStyleSheet("font-weight:bold; padding:6px;")
+        self.rec_name.setEnabled(True)
+        if out:
+            self.last_run = out
+            self._log(f"saved: {out}")
+            keep = [l for l in text.splitlines() if l.startswith(("duration", "TCP:", "live ", "NOTE"))]
+            for l in keep:
+                self._log("   " + l)
+        else:
+            self._log(text)
+        self.rec_info.setText("saved: " + (out or "FAILED"))
+
+    def _open_folder(self):
+        path = self.last_run or os.path.expanduser(self.exp_dir)
+        os.makedirs(path, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+
     def closeEvent(self, ev):
         self._timer.stop()
         try:
+            if self.rec is not None:                     # do not lose a running recording
+                self._rec_stop(blocking=True)
             self.b.shutdown()
         finally:
             super().closeEvent(ev)
@@ -942,6 +1094,7 @@ def main():
     ap.add_argument("--ws", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"),
                     help="allowed region of the tip, metres, robot frame")
     ap.add_argument("--speed", type=float, default=0.3, help="initial speed scaling of planned moves")
+    ap.add_argument("--exp-dir", default=EXPERIMENTS_DIR, help="base folder for the recorded runs")
     args, qt_args = ap.parse_known_args(sys.argv[1:] if sys.argv[1:2] != ["--ros-args"] else [])
     if not HAVE_ROS:
         sys.exit("ROS 2 Python modules not found - source /opt/ros/jazzy/setup.bash and your workspace first")
@@ -950,7 +1103,7 @@ def main():
     lo, hi = (args.ws[:3], args.ws[3:]) if args.ws else (WS_LO, WS_HI)
     ctrl = JogController(backend, lo, hi)
     backend.controller = ctrl
-    win = MainWindow(ctrl, backend)
+    win = MainWindow(ctrl, backend, args.exp_dir)
     win.show()
     sys.exit(app.exec_())
 

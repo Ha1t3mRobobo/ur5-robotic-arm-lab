@@ -16,6 +16,7 @@ from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
     RegisterEventHandler,
+    TimerAction,
 )
 from launch.conditions import IfCondition
 from launch.event_handlers import OnProcessExit
@@ -58,6 +59,8 @@ def generate_launch_description():
                                         description="Height at which the robot is spawned (0.0 for empty.sdf)")
     scene_arg = DeclareLaunchArgument("add_scene", default_value="true",
                                       description="Add table/tray to the MoveIt planning scene")
+    jog_arg = DeclareLaunchArgument("jog_ui", default_value="true",
+                                    description="Start the end-effector jog panel (ee_jog_ui.py) once everything is up")
     rviz_arg = DeclareLaunchArgument("use_rviz", default_value="true")
     gui_arg = DeclareLaunchArgument("gui", default_value="true",
                                     description="false = run Gazebo server only (no 3D window, much lighter)")
@@ -260,6 +263,9 @@ def generate_launch_description():
     )
 
     # --------------------------------------------------------------- start order
+    jog_ui = TimerAction(period=8.0, actions=[Node(          # give move_group / controllers a moment first
+        package=pkg, executable="ee_jog_ui.py", output="screen",
+        condition=IfCondition(LaunchConfiguration("jog_ui")))])
     after_spawn = RegisterEventHandler(
         OnProcessExit(target_action=spawn_robot, on_exit=[jsb_spawner]))
     after_jsb = RegisterEventHandler(
@@ -267,7 +273,7 @@ def generate_launch_description():
     after_arm = RegisterEventHandler(
         OnProcessExit(target_action=arm_spawner, on_exit=[gripper_spawner]))
     after_gripper = RegisterEventHandler(
-        OnProcessExit(target_action=gripper_spawner, on_exit=[move_group, static_tf, rviz, scene_objects]))
+        OnProcessExit(target_action=gripper_spawner, on_exit=[move_group, static_tf, rviz, scene_objects, jog_ui]))
 
     return LaunchDescription([
         world_arg,
@@ -277,6 +283,7 @@ def generate_launch_description():
         detect_arg,
         spawn_z_arg,
         scene_arg,
+        jog_arg,
         set_gz_path,
         set_ign_path,
         rsp,
