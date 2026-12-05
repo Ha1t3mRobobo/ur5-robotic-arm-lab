@@ -327,7 +327,7 @@ if HAVE_ROS:
         def __init__(self):
             super().__init__("ee_jog_ui", parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)])
             self.lock = threading.Lock()
-            self.q, self.q_time, self.dets, self.det_time = {}, None, [], None
+            self.q, self.q_time, self.dets, self.det_time, self.det_seq = {}, None, [], None, 0
             self.create_subscription(JointState, "/joint_states", self._on_js, qos_profile_sensor_data)
             self.create_subscription(Detection3DArray, "/detected_objects", self._on_det, 10)
             self.tf_buffer = Buffer()
@@ -396,7 +396,7 @@ if HAVE_ROS:
                 c, sz = d.bbox.center.position, d.bbox.size
                 dets.append(dict(name=d.id or "object", center=(c.x, c.y, c.z), size=(sz.x, sz.y, sz.z)))
             with self.lock:
-                self.dets, self.det_time = dets, time.time()
+                self.dets, self.det_time, self.det_seq = dets, time.time(), self.det_seq + 1
 
     class RosBackend:
         def __init__(self, speed=0.3):
@@ -438,7 +438,7 @@ if HAVE_ROS:
             if T is None:
                 n.get_logger().warn(f"tip pose unavailable: TF {BASE_FRAME} -> {TIP_LINK} failed ({n.tf_err}); "
                                     f"/compute_fk ready={n.fk.service_is_ready()}", throttle_duration_sec=3.0)
-            return dict(q=q, tcp=T, tip_src=src, tf_err=n.tf_err, age=age, dets=dets, move_group=self.cmd._move.server_is_ready(),
+            return dict(q=q, tcp=T, tip_src=src, tf_err=n.tf_err, age=age, dets=dets, det_seq=n.det_seq, move_group=self.cmd._move.server_is_ready(),
                         ik_ready=n.ik.service_is_ready(), valid_ready=n.valid.service_is_ready(), busy=self.busy)
 
         def joint_limits(self):
@@ -552,6 +552,56 @@ if HAVE_ROS:
 
 
 # ===================================================================================== window
+class ObjectTracker:
+    """Makes the camera detections steady for the GUI.
+
+    The detector publishes ~2 Hz, its list order can change, an object can drop out of a frame, and its centre jitters a
+    few mm.  Here every object keeps a stable id, is remembered for HOLD seconds after it was last seen and its position is
+    low-pass filtered, so the object list does not flicker and "Target = object" aims at a steady point.
+    """
+    HOLD = 3.0        # s an object stays in the list after its last detection
+    MATCH = 0.05      # m: a detection closer than this to a known object of the same name is that object
+    ALPHA = 0.4       # position filter (1 = no filtering)
+
+    def __init__(self):
+        self.items = []
+        self._uid = 0
+
+    def update(self, dets, now):
+        used = set()
+        for d in sorted(dets, key=lambda d: (d["name"], d["center"][1])):
+            p = np.array(d["center"], float)
+            best, best_d = None, self.MATCH
+            for it in self.items:
+                if it["name"] == d["name"] and it["uid"] not in used:
+                    dist = float(np.linalg.norm(it["pos"] - p))
+                    if dist < best_d:
+                        best, best_d = it, dist
+            if best is None:
+                self._uid += 1
+                best = dict(uid=self._uid, name=d["name"], pos=p, size=tuple(d["size"]), last=now)
+                self.items.append(best)
+            else:
+                best["pos"] = (1 - self.ALPHA) * best["pos"] + self.ALPHA * p
+                best["size"], best["last"] = tuple(d["size"]), now
+            used.add(best["uid"])
+        self.items = [it for it in self.items if now - it["last"] < self.HOLD]
+
+    def listing(self):
+        """[(uid, label)] sorted by name; a number is appended only when the same name is seen twice."""
+        out, items = [], sorted(self.items, key=lambda it: (it["name"], it["uid"]))
+        for it in items:
+            same = [o for o in items if o["name"] == it["name"]]
+            out.append((it["uid"], it["name"] if len(same) == 1 else f"{it['name']} #{same.index(it) + 1}"))
+        return out
+
+    def get(self, uid):
+        for it in self.items:
+            if it["uid"] == uid:
+                return it
+        return None
+
+
 class AxisRow(QtCore.QObject):
     """label | - | slider | + | spinbox  (slider in integer 1/scale units)."""
     changed = QtCore.pyqtSignal(float)
@@ -743,7 +793,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # ---- objects from the camera
         og = QtWidgets.QGroupBox("Objects seen by the camera")
-        ol = QtWidgets.QHBoxLayout(og)
+        ov = QtWidgets.QVBoxLayout(og)
+        ol = QtWidgets.QHBoxLayout()
+        ov.addLayout(ol)
+        self.obj_pos = QtWidgets.QLabel("no object seen")
+        self.obj_pos.setStyleSheet("color:#888; font-family: monospace;")
+        ov.addWidget(self.obj_pos)
         self.obj_combo = QtWidgets.QComboBox()
         self.obj_combo.setMinimumWidth(130)
         self.obj_lift = QtWidgets.QDoubleSpinBox()
@@ -759,7 +814,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ol.addWidget(self.obj_lift)
         ol.addWidget(b_obj)
         lay.addWidget(og)
-        self._obj_names = None
+        self.tracker, self._obj_key, self._det_seq = ObjectTracker(), None, None
 
         # ---- recording
         rg = QtWidgets.QGroupBox("Recording  (plots + CSV of the run)")
@@ -922,17 +977,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._grip_pending = None
 
     def _to_object(self):
-        name = self.obj_combo.currentText()
-        for d in self.b.state()["dets"]:
-            if d["name"] == name:
-                c = np.array(d["center"]) + [0, 0, self.obj_lift.value()]
-                self.c.set_target(xyz=c)
-                self._show_target()
-                self._mark(f"target = {name}")
-                self._log(f"target = {name} + {self.obj_lift.value():.2f} m"
-                          + ("" if np.allclose(self.c.get_target()[0], c) else "  (clipped to the workspace box)"))
-                return
-        self._log("object not visible any more")
+        it = self.tracker.get(self.obj_combo.currentData())
+        if it is None:
+            self._log("no object selected / seen")
+            return
+        label = self.obj_combo.currentText()
+        if self._mode() == "joint":                        # objects are Cartesian targets
+            self.tabs.setCurrentIndex(0)                   # (this stops live follow and syncs the targets first)
+        c = it["pos"] + [0, 0, self.obj_lift.value()]
+        self.c.set_target(xyz=c)
+        self._show_target()
+        self._mark(f"target = {label}")
+        self._log(f"target = {label} + {self.obj_lift.value():.2f} m"
+                  + ("" if np.allclose(self.c.get_target()[0], c) else "  (clipped to the workspace box)")
+                  + ("" if self.c.live else "  - turn on Live follow or press Go (planned)"))
 
     # ------------------------------------------------------------------ periodic refresh
     def _refresh(self):
@@ -962,14 +1020,30 @@ class MainWindow(QtWidgets.QMainWindow):
                     if n in lim:
                         r.set_range(math.degrees(lim[n][0]), math.degrees(lim[n][1]))
                 self._limits_applied = True
-        names = [d["name"] for d in st["dets"]]
-        if names != self._obj_names:
-            self._obj_names = names
-            cur = self.obj_combo.currentText()
+        seq = st.get("det_seq")
+        if seq is None or seq != self._det_seq:                       # only when a new detection message arrived
+            self._det_seq = seq
+            self.tracker.update(st["dets"], time.time())
+        else:
+            self.tracker.update([], time.time())                      # just let old objects expire
+        listing = self.tracker.listing()
+        if listing != self._obj_key and not self.obj_combo.view().isVisible():
+            cur = self.obj_combo.currentData()
+            self.obj_combo.blockSignals(True)
             self.obj_combo.clear()
-            self.obj_combo.addItems(names)
-            if cur in names:
-                self.obj_combo.setCurrentText(cur)
+            for uid, label in listing:
+                self.obj_combo.addItem(label, uid)
+            idx = self.obj_combo.findData(cur) if cur is not None else -1
+            self.obj_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self.obj_combo.blockSignals(False)
+            self._obj_key = listing
+        it = self.tracker.get(self.obj_combo.currentData())
+        if it is None:
+            self.obj_pos.setText("no object seen")
+        else:
+            p = it["pos"]
+            old = time.time() - it["last"]
+            self.obj_pos.setText(f"x {p[0]:+.3f}  y {p[1]:+.3f}  z {p[2]:+.3f}" + (f"   (not seen for {old:.0f} s)" if old > 1.0 else ""))
         if self.rec is not None:
             with self.rec._lock:
                 n_js, n_cmd = len(self.rec.js), len(self.rec.cmd)

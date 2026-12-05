@@ -1,0 +1,35 @@
+Run saved run_2026-12-05_09-38-57
+duration: 67.8 s (sim), 6776 joint_state samples
+
+joint             max |vel|   max |acc|  max |torque|  rms torque
+shoulder_pan          1.041       5.996       150.000      16.076
+shoulder_lift         0.482       3.841       100.533      27.698
+elbow                 1.320       5.708       150.000      22.823
+wrist_1               1.851       9.316        28.000       6.669
+wrist_2               1.576       4.510        28.000       6.556
+wrist_3               1.412       6.169         8.395       0.326
+units: rad/s, rad/s^2, N.m
+TCP: max speed 0.900 m/s, path length 3.838 m
+live joints: max |command - actual| 68.78 deg, rms 7.16 deg
+live tip: max following error 216.5 mm, rms 58.3 mm
+
+phases (sim time):
+     0.00 s  recording start
+     4.44 s  target = yellow_box
+     6.16 s  planned move (cartesian)
+     9.19 s  planned move done
+    16.91 s  target = green_box
+    17.76 s  planned move (cartesian)
+    19.24 s  planned move done
+    22.28 s  target = blue_cylinder #1
+    22.68 s  planned move (cartesian)
+    23.61 s  planned move done
+    25.85 s  target = blue_cylinder #1
+    27.50 s  target = blue_cylinder #1
+    27.85 s  planned move (cartesian)
+    29.41 s  planned move done
+    29.64 s  live ON (cartesian)
+    64.62 s  live OFF
+    64.62 s  ready pose
+    64.77 s  planned move (cartesian)
+    66.72 s  recording stop

@@ -61,7 +61,7 @@ def generate_launch_description():
                                       description="Add table/tray to the MoveIt planning scene")
     jog_arg = DeclareLaunchArgument("jog_ui", default_value="true",
                                     description="Start the end-effector jog panel (ee_jog_ui.py) once everything is up")
-    rviz_arg = DeclareLaunchArgument("use_rviz", default_value="true")
+    rviz_arg = DeclareLaunchArgument("use_rviz", default_value="false")
     gui_arg = DeclareLaunchArgument("gui", default_value="true",
                                     description="false = run Gazebo server only (no 3D window, much lighter)")
     camera_arg = DeclareLaunchArgument("camera", default_value="true",
